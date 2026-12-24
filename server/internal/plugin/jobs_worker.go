@@ -13,7 +13,7 @@ func (m *Manager) jobWorker(name string) {
 	defer ticker.Stop()
 	for {
 		select {
-		case <-m.done:
+		case <-m.ctx.Done():
 			return
 		case <-ticker.C:
 			m.runOneJob(name + "-" + randomJobID())
@@ -25,7 +25,13 @@ func (m *Manager) runOneJob(worker string) {
 	if m.cfg.Jobs == nil {
 		return
 	}
-	ctx := context.Background()
+	// Stop taking leases on shutdown. Let an already claimed step record
+	// its result with time left on its 90s lease.
+	if m.ctx.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
 	// The lease must outlive the largest step budget (30s) plus DB/PNG work;
 	// a 30s lease let another worker reclaim and double-run a live step.
 	j, err := m.cfg.Jobs.Claim(ctx, worker, time.Now(), 90*time.Second)
@@ -38,16 +44,18 @@ func (m *Manager) runOneJob(worker string) {
 	}
 	m.mu.RLock()
 	inst := m.instances[j.Plugin]
-	m.mu.RUnlock()
 	if inst == nil || !inst.enabled || inst.jobRt == nil {
+		m.mu.RUnlock()
 		_ = m.cfg.Jobs.Requeue(ctx, j.ID, worker)
 		return
 	}
 	// Two workers may claim two due jobs of the same plugin; the job VM is
 	// shared, so serialize steps per instance instead of racing rt.jobUser.
+	rt, sem := inst.jobRt, inst.jobSem
+	m.mu.RUnlock()
 	select {
-	case inst.jobSem <- struct{}{}:
-		defer func() { <-inst.jobSem }()
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
 	default:
 		_ = m.cfg.Jobs.Requeue(ctx, j.ID, worker)
 		return
@@ -58,7 +66,7 @@ func (m *Manager) runOneJob(worker string) {
 		_ = m.cfg.Jobs.MarkCancelled(ctx, j.ID, worker)
 		return
 	}
-	res, err := inst.jobRt.runJobStep(ctx, j)
+	res, err := rt.runJobStep(ctx, j)
 	if err != nil {
 		// Cancel may have arrived mid-step. Fail is guarded by
 		// state='running', so without this the job would be stranded in

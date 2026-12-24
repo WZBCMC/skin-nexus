@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -127,7 +128,10 @@ type Manager struct {
 	extraRoutes []goRoute
 
 	events    chan eventItem
-	done      chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
+	workers   sync.WaitGroup
+	changing  map[string]chan struct{}
 	closeOnce sync.Once
 	limits    *routeLimits
 	hostInfo  atomic.Pointer[HostInfo]
@@ -156,17 +160,20 @@ var ErrPluginNotFound = errors.New("plugin: not found")
 // NewHost builds a Manager and starts its event worker.
 func NewHost(cfg RuntimeConfig) *Manager {
 	cfg.withDefaults()
+	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
 		cfg:       cfg,
 		instances: map[string]*instance{},
 		events:    make(chan eventItem, 256),
-		done:      make(chan struct{}),
+		ctx:       ctx,
+		cancel:    cancel,
+		changing:  make(map[string]chan struct{}),
 		limits:    newRouteLimits(),
 	}
-	go m.eventWorker()
+	m.workers.Go(m.eventWorker)
 	if cfg.Jobs != nil {
-		go m.jobWorker("worker-a")
-		go m.jobWorker("worker-b")
+		m.workers.Go(func() { m.jobWorker("worker-a") })
+		m.workers.Go(func() { m.jobWorker("worker-b") })
 	}
 	return m
 }
@@ -408,7 +415,10 @@ func (m *Manager) startInstance(ctx context.Context, inst *instance) error {
 	return nil
 }
 
-func (m *Manager) persistMeta(ctx context.Context, inst *instance) {
+func (m *Manager) persistMeta(ctx context.Context, current *instance) {
+	m.mu.RLock()
+	inst := *current
+	m.mu.RUnlock()
 	st := m.platformStore()
 	if st == nil || inst.info.Name == "" {
 		return
@@ -451,8 +461,46 @@ func (m *Manager) setProvenance(ctx context.Context, name, source, trust, signer
 	}
 }
 
+// Changes to one plugin run in order. The registry lock must stay free
+// during filesystem/SQL calls and VM shutdown, including reentrant reads.
+func (m *Manager) beginChange(ctx context.Context, name string) (func(), error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		m.mu.Lock()
+		if m.ctx.Err() != nil {
+			m.mu.Unlock()
+			return nil, context.Canceled
+		}
+		pending := m.changing[name]
+		if pending == nil {
+			pending = make(chan struct{})
+			m.changing[name] = pending
+			m.mu.Unlock()
+			return func() {
+				m.mu.Lock()
+				delete(m.changing, name)
+				close(pending)
+				m.mu.Unlock()
+			}, nil
+		}
+		m.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-pending:
+		}
+	}
+}
+
 // Enable validates, persists and starts a plugin.
 func (m *Manager) Enable(ctx context.Context, name string) error {
+	finish, err := m.beginChange(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer finish()
 	m.mu.RLock()
 	inst, ok := m.instances[name]
 	if !ok {
@@ -482,11 +530,14 @@ func (m *Manager) Enable(ctx context.Context, name string) error {
 	}
 	if err := m.setEnabledOption(ctx, name, true); err != nil {
 		next.rt.close()
+		if next.jobRt != nil {
+			next.jobRt.close()
+		}
 		return err
 	}
 	m.replaceInstance(name, next)
 	if m.cfg.Jobs != nil {
-		_ = m.cfg.Jobs.ResumePausedByPlugin(context.Background(), name)
+		_ = m.cfg.Jobs.ResumePausedByPlugin(ctx, name)
 	}
 	m.audit(ctx, "plugin_enable", map[string]any{"plugin": name, "version": info.Version, "permissions": info.Permissions})
 	m.persistMeta(ctx, next)
@@ -495,6 +546,11 @@ func (m *Manager) Enable(ctx context.Context, name string) error {
 
 // Disable removes a plugin from dispatch and closes its VM.
 func (m *Manager) Disable(ctx context.Context, name string) error {
+	finish, err := m.beginChange(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer finish()
 	m.mu.Lock()
 	inst, ok := m.instances[name]
 	if !ok {
@@ -505,9 +561,14 @@ func (m *Manager) Disable(ctx context.Context, name string) error {
 		m.mu.Unlock()
 		return nil
 	}
+	m.mu.Unlock()
 	if err := m.setEnabledOption(ctx, name, false); err != nil {
-		m.mu.Unlock()
 		return err
+	}
+	m.mu.Lock()
+	if m.instances[name] != inst {
+		m.mu.Unlock()
+		return ErrPluginNotFound
 	}
 	rt := inst.rt
 	inst.rt = nil
@@ -523,7 +584,7 @@ func (m *Manager) Disable(ctx context.Context, name string) error {
 		jobRt.close()
 	}
 	if m.cfg.Jobs != nil {
-		_ = m.cfg.Jobs.PausePlugin(context.Background(), name)
+		_ = m.cfg.Jobs.PausePlugin(ctx, name)
 	}
 	if rt != nil {
 		rt.close()
@@ -537,6 +598,11 @@ func (m *Manager) Disable(ctx context.Context, name string) error {
 // VM is built before the old one is swapped out; a failed reload keeps the old
 // runtime alive and marks the instance degraded.
 func (m *Manager) Reload(ctx context.Context, name string) error {
+	finish, err := m.beginChange(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer finish()
 	m.mu.RLock()
 	old, ok := m.instances[name]
 	if !ok {
@@ -618,21 +684,37 @@ func (m *Manager) replaceInstance(name string, next *instance) {
 // Close stops the event worker and releases every VM.
 func (m *Manager) Close() error {
 	m.closeOnce.Do(func() {
-		close(m.done)
+		m.cancel()
+		m.workers.Wait()
+		// No new changes are admitted after cancellation. Let current swaps
+		// finish so none can publish a live VM after the final snapshot.
+		m.mu.RLock()
+		pending := make([]chan struct{}, 0, len(m.changing))
+		for _, ch := range m.changing {
+			pending = append(pending, ch)
+		}
+		m.mu.RUnlock()
+		for _, ch := range pending {
+			<-ch
+		}
 		if m.limits != nil {
 			m.limits.close()
 		}
+		var retired []*runtime
 		m.mu.Lock()
-		defer m.mu.Unlock()
 		for _, inst := range m.instances {
 			if inst.rt != nil {
-				inst.rt.close()
+				retired = append(retired, inst.rt)
 				inst.rt = nil
 			}
 			if inst.jobRt != nil {
-				inst.jobRt.close()
+				retired = append(retired, inst.jobRt)
 				inst.jobRt = nil
 			}
+		}
+		m.mu.Unlock()
+		for _, rt := range retired {
+			rt.close()
 		}
 	})
 	return nil
@@ -642,9 +724,12 @@ func (m *Manager) Close() error {
 func (m *Manager) eventWorker() {
 	for {
 		select {
-		case <-m.done:
+		case <-m.ctx.Done():
 			return
 		case item := <-m.events:
+			if m.ctx.Err() != nil {
+				return
+			}
 			m.dispatchEvent(item)
 		}
 	}
@@ -659,31 +744,11 @@ func (m *Manager) emit(kind int, payload any) {
 }
 
 func (m *Manager) dispatchEvent(item eventItem) {
-	ctx := context.Background()
+	ctx := m.ctx
 	m.mu.RLock()
-	switch item.kind {
-	case eventUpload:
-		e := item.payload.(TextureUploadedEvent)
-		for _, h := range m.extra.upload {
-			h := h
-			runGuarded(ctx, h.timeout, func(context.Context) error { return h.fn(ctx, e) })
-		}
-	case eventLifecycle:
-		e := item.payload.(UserLifecycleEvent)
-		for _, h := range m.extra.lifecycle {
-			h := h
-			runGuarded(ctx, h.timeout, func(context.Context) error { return h.fn(ctx, e) })
-		}
-	case eventAuth:
-		e := item.payload.(AuthPhaseEvent)
-		for _, h := range m.extra.auth {
-			h := h
-			runGuarded(ctx, h.timeout, func(context.Context) error { return h.fn(ctx, e) })
-		}
-	case eventGeneric:
-		// Generic events are plugin-to-plugin (no host-level Go subscribers yet).
-	}
-
+	// Host hooks are append-only. Capture their slice headers with the VM
+	// targets, then invoke both sets after releasing the registry lock.
+	extra := m.extra
 	type target struct {
 		fn func(context.Context) error
 	}
@@ -722,15 +787,39 @@ func (m *Manager) dispatchEvent(item eventItem) {
 		}
 	}
 	m.mu.RUnlock()
-
+	switch item.kind {
+	case eventUpload:
+		e := item.payload.(TextureUploadedEvent)
+		for _, h := range extra.upload {
+			runGuarded(ctx, h.timeout, func(inner context.Context) error { return h.fn(inner, e) })
+		}
+	case eventLifecycle:
+		e := item.payload.(UserLifecycleEvent)
+		for _, h := range extra.lifecycle {
+			runGuarded(ctx, h.timeout, func(inner context.Context) error { return h.fn(inner, e) })
+		}
+	case eventAuth:
+		e := item.payload.(AuthPhaseEvent)
+		for _, h := range extra.auth {
+			runGuarded(ctx, h.timeout, func(inner context.Context) error { return h.fn(inner, e) })
+		}
+	}
 	for _, t := range targets {
+		if ctx.Err() != nil {
+			return
+		}
 		_ = t.fn(ctx) // JS hooks self-timeout inside the VM
 	}
 }
 
 // runGuarded bounds a host-level (Go) hook so a misbehaving callback cannot
 // stall the dispatcher.
-func runGuarded(ctx context.Context, d time.Duration, fn func(context.Context) error) {
+func runGuarded(ctx context.Context, d time.Duration, fn func(context.Context) error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -738,7 +827,9 @@ func runGuarded(ctx context.Context, d time.Duration, fn func(context.Context) e
 	}()
 	select {
 	case <-done:
-	case <-time.After(d):
+		return ctx.Err() == nil
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -759,7 +850,12 @@ func (m *Manager) ProfileFilter(ctx context.Context, p *UserProfileFilter) {
 	m.mu.RUnlock()
 
 	for _, h := range extra {
-		runGuarded(ctx, h.timeout, func(context.Context) error { return h.fn(ctx, p) })
+		// A Go hook cannot be forcibly stopped. Only publish completed edits.
+		candidate := *p
+		candidate.TexturesURL = maps.Clone(p.TexturesURL)
+		if runGuarded(ctx, h.timeout, func(inner context.Context) error { return h.fn(inner, &candidate) }) {
+			*p = candidate
+		}
 	}
 	for _, fn := range pluginFns {
 		_ = fn(ctx, p)
@@ -783,7 +879,10 @@ func (m *Manager) TextureURL(ctx context.Context, hash, base, typ string) string
 	m.mu.RUnlock()
 
 	for _, h := range extra {
-		runGuarded(ctx, h.timeout, func(context.Context) error { return h.fn(ctx, &f) })
+		candidate := f
+		if runGuarded(ctx, h.timeout, func(inner context.Context) error { return h.fn(inner, &candidate) }) {
+			f = candidate
+		}
 	}
 	for _, fn := range pluginFns {
 		_ = fn(ctx, &f)
