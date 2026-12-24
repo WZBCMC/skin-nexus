@@ -137,9 +137,16 @@ func newRuntime(info Info, t timeouts, logSink func(string), cfg *configState, s
 	if loadTimeout <= 0 {
 		loadTimeout = 2 * time.Second
 	}
-	timer := time.AfterFunc(loadTimeout, func() { rt.vm.Interrupt(errTimeout) })
+	interrupted := make(chan struct{})
+	timer := time.AfterFunc(loadTimeout, func() {
+		rt.vm.Interrupt(errTimeout)
+		close(interrupted)
+	})
 	_, err = rt.vm.RunString(string(src))
-	timer.Stop()
+	// A fired callback must finish before the VM can be published or closed.
+	if !timer.Stop() {
+		<-interrupted
+	}
 	rt.vm.ClearInterrupt()
 	if err != nil {
 		return nil, fmt.Errorf("run entrypoint: %w", err)

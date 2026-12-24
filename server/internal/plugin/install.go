@@ -45,7 +45,7 @@ func (m *Manager) stateDir() string {
 	if m.cfg.StateDir != "" {
 		return m.cfg.StateDir
 	}
-	return filepath.Join(m.cfg.Dir, ".state")
+	return filepath.Join(m.pluginDir(), ".state")
 }
 
 func (m *Manager) ensureInstallDirs() error {
@@ -103,6 +103,11 @@ func (m *Manager) InstallBundle(ctx context.Context, zipPath string, opts Instal
 	if insp.Status != TrustVerified && !opts.AcceptUnverified {
 		return &InstallResult{Inspection: insp, State: "unverified", Source: opts.Source}, ErrUnverifiedPlugin
 	}
+	finish, err := m.beginChange(ctx, insp.Name)
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
 	source := opts.Source
 	if source == "" {
 		source = "manual"
@@ -167,40 +172,38 @@ func (m *Manager) InstallBundle(ctx context.Context, zipPath string, opts Instal
 	if len(plan.AddedPermissions) > 0 && !opts.Consent {
 		return &InstallResult{Plan: plan, State: "consent", Source: source, Inspection: insp}, ErrConsentRequired
 	}
-	wasEnabled := m.enabledOption(ctx, info.Name)
-	m.stopRuntime(info.Name)
-	target := filepath.Join(m.cfg.Dir, info.Name)
+	wasEnabled := m.enabledBeforeSwap(ctx, info.Name)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	target := filepath.Join(m.pluginDir(), info.Name)
 	backup := filepath.Join(m.stateDir(), "rollback", info.Name)
+	hadTarget := false
 	if _, err := os.Stat(target); err == nil {
-		_ = os.RemoveAll(backup)
-		if err := os.MkdirAll(filepath.Dir(backup), 0o755); err != nil {
+		if err := os.RemoveAll(backup); err != nil {
 			return nil, err
 		}
 		if err := os.Rename(target, backup); err != nil {
 			return nil, fmt.Errorf("move old plugin aside: %w", err)
 		}
+		hadTarget = true
+	} else if !os.IsNotExist(err) {
+		return nil, err
 	}
 	if err := os.Rename(root, target); err != nil {
-		// Best-effort restore of the previous version.
-		if _, statErr := os.Stat(backup); statErr == nil {
-			_ = os.Rename(backup, target)
+		if hadTarget {
+			err = errors.Join(err, os.Rename(backup, target))
 		}
 		return nil, fmt.Errorf("activate plugin: %w", err)
 	}
-	if err := m.Load(m.cfg.Dir); err != nil {
-		_ = m.restoreRollback(info.Name, target, backup)
+	if !hadTarget {
+		backup = ""
+	}
+	if err := m.activateSwap(ctx, info.Name, target, backup, wasEnabled); err != nil {
 		return nil, err
 	}
-	st := m.statusOf(info.Name)
-	if st == nil || st.State == "error" || (wasEnabled && st.State != "loaded") {
-		_ = m.restoreRollback(info.Name, target, backup)
-		if st != nil {
-			return nil, fmt.Errorf("plugin activation failed: %s", st.LastError)
-		}
-		return nil, errors.New("plugin activation failed")
-	}
 	m.setProvenance(ctx, info.Name, source, insp.Status, insp.KeyID, insp.ZipSHA)
-	st = m.statusOf(info.Name)
+	st := m.statusOf(info.Name)
 	action := "plugin_install"
 	if wasEnabled {
 		action = "plugin_upgrade"
@@ -212,31 +215,78 @@ func (m *Manager) InstallBundle(ctx context.Context, zipPath string, opts Instal
 	return &InstallResult{Plan: plan, State: st.State, Source: source, Inspection: insp}, nil
 }
 
+func (m *Manager) enabledBeforeSwap(ctx context.Context, name string) bool {
+	m.mu.RLock()
+	inst := m.instances[name]
+	running := inst != nil && inst.enabled
+	m.mu.RUnlock()
+	return running || m.enabledOption(ctx, name)
+}
+
 func (m *Manager) statusOf(name string) *Status {
-	for _, st := range m.List() {
-		if st.Name == name {
-			return &st
+	m.mu.RLock()
+	inst := m.instances[name]
+	if inst == nil {
+		m.mu.RUnlock()
+		return nil
+	}
+	st, rt := inst.status(), inst.rt
+	m.mu.RUnlock()
+	st.addRuntime(rt)
+	return &st
+}
+
+// Once the directory has moved, finish activation or restore the previous
+// copy even if the HTTP request disconnects. The caller still owns the
+// per-plugin change, so Close waits for both VMs and any recovery load.
+func (m *Manager) activateSwap(ctx context.Context, name, target, backup string, wasEnabled bool) error {
+	m.stopRuntime(name)
+	load := func() error {
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		inst, err := m.loadOne(loadCtx, name, wasEnabled)
+		if err != nil {
+			return err
 		}
+		if err := m.replaceInstance(name, inst); err != nil {
+			return err
+		}
+		m.persistMeta(loadCtx, inst)
+		return nil
+	}
+	if err := load(); err != nil {
+		activationErr := fmt.Errorf("plugin activation failed: %w", err)
+		if err := os.RemoveAll(target); err != nil || backup == "" {
+			m.removeInstance(name)
+			return errors.Join(activationErr, err)
+		}
+		if err := os.Rename(backup, target); err != nil {
+			return errors.Join(activationErr, err)
+		}
+		return errors.Join(activationErr, load())
 	}
 	return nil
 }
 
-func (m *Manager) restoreRollback(name, target, backup string) error {
-	_ = os.RemoveAll(target)
-	if _, err := os.Stat(backup); err == nil {
-		_ = os.Rename(backup, target)
-	}
-	return m.Load(m.cfg.Dir)
-}
-
 // Rollback restores the previous version saved by the last upgrade.
 func (m *Manager) Rollback(ctx context.Context, name string) error {
+	if !nameRe.MatchString(name) {
+		return ErrNoRollback
+	}
+	finish, err := m.beginChange(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer finish()
 	backup := filepath.Join(m.stateDir(), "rollback", name)
 	if _, err := os.Stat(backup); err != nil {
 		return ErrNoRollback
 	}
-	target := filepath.Join(m.cfg.Dir, name)
-	m.stopRuntime(name)
+	wasEnabled := m.enabledBeforeSwap(ctx, name)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	target := filepath.Join(m.pluginDir(), name)
 	trash := filepath.Join(m.stateDir(), "quarantine", "trash", txID())
 	if err := os.MkdirAll(filepath.Dir(trash), 0o755); err != nil {
 		return err
@@ -245,12 +295,18 @@ func (m *Manager) Rollback(ctx context.Context, name string) error {
 		if err := os.Rename(target, trash); err != nil {
 			return err
 		}
-	}
-	if err := os.Rename(backup, target); err != nil {
-		_ = os.Rename(trash, target)
+	} else if os.IsNotExist(err) {
+		trash = ""
+	} else {
 		return err
 	}
-	if err := m.Load(m.cfg.Dir); err != nil {
+	if err := os.Rename(backup, target); err != nil {
+		if trash != "" {
+			return errors.Join(err, os.Rename(trash, target))
+		}
+		return err
+	}
+	if err := m.activateSwap(ctx, name, target, trash, wasEnabled); err != nil {
 		return err
 	}
 	m.audit(ctx, "plugin_rollback", map[string]any{"plugin": name})
@@ -259,14 +315,15 @@ func (m *Manager) Rollback(ctx context.Context, name string) error {
 
 // Uninstall removes the live plugin directory. Data is kept unless purge.
 func (m *Manager) Uninstall(ctx context.Context, name string, purge bool) error {
-	m.mu.RLock()
-	_, ok := m.instances[name]
-	m.mu.RUnlock()
-	if !ok {
-		return ErrPluginNotFound
+	finish, err := m.beginChange(ctx, name)
+	if err != nil {
+		return err
 	}
-	_ = m.Disable(ctx, name)
-	target := filepath.Join(m.cfg.Dir, name)
+	defer finish()
+	if err := m.disable(ctx, name); err != nil {
+		return err
+	}
+	target := filepath.Join(m.pluginDir(), name)
 	trash := filepath.Join(m.stateDir(), "quarantine", "trash", txID())
 	if err := os.MkdirAll(filepath.Dir(trash), 0o755); err != nil {
 		return err
@@ -275,6 +332,8 @@ func (m *Manager) Uninstall(ctx context.Context, name string, purge bool) error 
 		if err := os.Rename(target, trash); err != nil {
 			return err
 		}
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 	m.removeInstance(name)
 	if purge {
@@ -295,24 +354,23 @@ func (m *Manager) stopRuntime(name string) {
 		m.mu.Unlock()
 		return
 	}
-	rt := inst.rt
-	inst.rt = nil
+	rt, jobRt := inst.rt, inst.jobRt
+	inst.rt, inst.jobRt = nil, nil
 	inst.enabled = false
 	inst.state = "disabled"
 	inst.health = "disabled"
+	inst.updatedAt = time.Now()
+	m.refreshHostInfoLocked()
 	m.mu.Unlock()
-	if rt != nil {
-		rt.close()
-	}
+	closeRuntimes(rt, jobRt)
 }
 
 func (m *Manager) removeInstance(name string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	var rt, jobRt *runtime
 	if inst, ok := m.instances[name]; ok {
-		if inst.rt != nil {
-			inst.rt.close()
-		}
+		rt, jobRt = inst.rt, inst.jobRt
+		inst.rt, inst.jobRt = nil, nil
 		delete(m.instances, name)
 	}
 	out := m.order[:0]
@@ -323,6 +381,8 @@ func (m *Manager) removeInstance(name string) {
 	}
 	m.order = out
 	m.refreshHostInfoLocked()
+	m.mu.Unlock()
+	closeRuntimes(rt, jobRt)
 }
 
 // CleanupOldState prunes rollback copies older than the retention window.

@@ -244,7 +244,13 @@ func optionKey(name string) string { return "plugin_enabled:" + name }
 // error so fresh deployments boot cleanly. Script execution happens outside
 // Manager.mu so one slow entrypoint cannot block List/Handler.
 func (m *Manager) Load(dir string) error {
+	m.mu.Lock()
+	if err := m.ctx.Err(); err != nil {
+		m.mu.Unlock()
+		return err
+	}
 	m.cfg.Dir = dir
+	m.mu.Unlock()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -252,7 +258,6 @@ func (m *Manager) Load(dir string) error {
 		}
 		return err
 	}
-	ctx := context.Background()
 	count := 0
 	for _, e := range entries {
 		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
@@ -263,64 +268,48 @@ func (m *Manager) Load(dir string) error {
 			continue
 		}
 		count++
-		m.loadOne(ctx, e.Name())
+		finish, err := m.beginChange(m.ctx, e.Name())
+		if err != nil {
+			return err
+		}
+		func() {
+			defer finish()
+			// A broken plugin is reported in List and does not stop discovery.
+			inst, _ := m.loadOne(m.ctx, e.Name(), m.enabledOption(m.ctx, e.Name()))
+			if err := m.replaceInstance(e.Name(), inst); err == nil {
+				m.persistMeta(m.ctx, inst)
+			}
+		}()
 	}
-	m.mu.Lock()
-	sort.Strings(m.order)
-	m.refreshHostInfoLocked()
-	m.mu.Unlock()
 	return nil
 }
 
-func (m *Manager) loadOne(ctx context.Context, name string) {
-	dir := filepath.Join(m.cfg.Dir, name)
-	info, err := loadManifest(dir, name)
-	if err != nil {
-		inst := &instance{info: Info{Manifest: Manifest{Name: name}}, state: "error", health: "error", lastErr: err.Error(), jobSem: make(chan struct{}, 1)}
-		m.insertInstance(name, inst)
-		m.audit(ctx, "plugin_load_failed", map[string]any{"plugin": name, "error": err.Error()})
-		m.persistMeta(ctx, inst)
-		return
-	}
-	inst, prepErr := m.prepareInstance(ctx, name, info)
-	if prepErr == nil && m.enabledOption(ctx, name) {
-		if rerr := m.startInstance(ctx, inst); rerr != nil {
-			inst.state = "error"
-			inst.health = "error"
-			inst.lastErr = rerr.Error()
-			m.audit(ctx, "plugin_load_failed", map[string]any{"plugin": name, "version": info.Version, "error": rerr.Error()})
-		} else {
-			m.audit(ctx, "plugin_loaded", map[string]any{"plugin": name, "version": info.Version, "permissions": info.Permissions})
-		}
-	}
-	if prepErr != nil {
-		m.audit(ctx, "plugin_load_failed", map[string]any{"plugin": name, "version": info.Version, "error": prepErr.Error()})
-	}
-	m.insertInstance(name, inst)
-	m.persistMeta(ctx, inst)
+func (m *Manager) pluginDir() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.cfg.Dir
 }
 
-func (m *Manager) insertInstance(name string, inst *instance) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if old, ok := m.instances[name]; ok {
-		if inst.installedAt.IsZero() {
-			inst.installedAt = old.installedAt
+// loadOne builds a candidate inside beginChange. Only startup publishes
+// broken plugins. An unsuccessful upgrade must leave stored config intact.
+func (m *Manager) loadOne(ctx context.Context, name string, enabled bool) (*instance, error) {
+	info, err := loadManifest(filepath.Join(m.pluginDir(), name), name)
+	var inst *instance
+	if err != nil {
+		inst = &instance{info: Info{Manifest: Manifest{Name: name}}, jobSem: make(chan struct{}, 1)}
+	} else {
+		inst, err = m.prepareInstance(ctx, name, info)
+		if err == nil && enabled {
+			err = m.startInstance(ctx, inst)
 		}
-		if old.rt != nil && old.rt != inst.rt {
-			old.rt.close()
-		}
-		m.instances[name] = inst
-		m.refreshHostInfoLocked()
-		return
 	}
-	if inst.installedAt.IsZero() {
-		inst.installedAt = time.Now()
+	if err != nil {
+		inst.state, inst.health, inst.lastErr = "error", "error", err.Error()
+		m.audit(ctx, "plugin_load_failed", map[string]any{"plugin": name, "version": info.Version, "error": err.Error()})
+	} else if inst.enabled {
+		m.audit(ctx, "plugin_loaded", map[string]any{"plugin": name, "version": info.Version, "permissions": info.Permissions})
 	}
-	inst.updatedAt = time.Now()
-	m.instances[name] = inst
-	m.order = append(m.order, name)
-	m.refreshHostInfoLocked()
+	return inst, err
 }
 
 // prepareInstance parses the manifest config (and minServer) without starting
@@ -396,7 +385,6 @@ func (m *Manager) startInstance(ctx context.Context, inst *instance) error {
 			}
 		}
 	}
-	inst.rt = rt
 	var jobRt *runtime
 	if m.cfg.Jobs != nil && inst.info.hasPermission(PermScheduleJobs) && len(inst.info.Jobs) > 0 {
 		jobRt, err = newRuntime(inst.info, m.cfg.timeouts(), m.logSink, inst.config, storeSvc, m.HostInfo, m.accountService, m.cfg.Jobs)
@@ -405,7 +393,7 @@ func (m *Manager) startInstance(ctx context.Context, inst *instance) error {
 			return err
 		}
 	}
-	inst.jobRt = jobRt
+	inst.rt, inst.jobRt = rt, jobRt
 	inst.enabled = true
 	inst.state = "loaded"
 	inst.health = "ok"
@@ -426,7 +414,15 @@ func (m *Manager) persistMeta(ctx context.Context, current *instance) {
 	manifest, _ := json.Marshal(inst.info.Manifest)
 	var cfg []byte
 	if inst.config != nil {
-		cfg, _ = json.Marshal(inst.config.all())
+		// The live config includes resolved secrets. Only public values
+		// belong in plugin_meta, including when recording a failed change.
+		values := inst.config.all()
+		if inst.configSchema != nil {
+			for k := range inst.configSchema.SecretFields() {
+				delete(values, k)
+			}
+		}
+		cfg, _ = json.Marshal(values)
 	}
 	state := inst.state
 	if inst.enabled {
@@ -489,6 +485,8 @@ func (m *Manager) beginChange(ctx context.Context, name string) (func(), error) 
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-m.ctx.Done():
+			return nil, m.ctx.Err()
 		case <-pending:
 		}
 	}
@@ -512,30 +510,24 @@ func (m *Manager) Enable(ctx context.Context, name string) error {
 		return nil
 	}
 	m.mu.RUnlock()
-	info, err := loadManifest(filepath.Join(m.cfg.Dir, name), name)
+	info, err := loadManifest(filepath.Join(m.pluginDir(), name), name)
 	if err != nil {
-		m.setInstanceState(name, "error", "error", err.Error())
-		return err
+		return m.changeFailed(ctx, inst, err)
 	}
 	next, prepErr := m.prepareInstance(ctx, name, info)
 	if prepErr != nil {
-		m.setInstanceState(name, "error", "error", prepErr.Error())
-		m.persistMeta(ctx, next)
-		return prepErr
+		return m.changeFailed(ctx, inst, prepErr)
 	}
 	if err := m.startInstance(ctx, next); err != nil {
-		m.setInstanceState(name, "error", "error", err.Error())
-		m.persistMeta(ctx, next)
-		return err
+		return m.changeFailed(ctx, inst, err)
 	}
 	if err := m.setEnabledOption(ctx, name, true); err != nil {
-		next.rt.close()
-		if next.jobRt != nil {
-			next.jobRt.close()
-		}
+		closeRuntimes(next.rt, next.jobRt)
+		return m.changeFailed(ctx, inst, err)
+	}
+	if err := m.replaceInstance(name, next); err != nil {
 		return err
 	}
-	m.replaceInstance(name, next)
 	if m.cfg.Jobs != nil {
 		_ = m.cfg.Jobs.ResumePausedByPlugin(ctx, name)
 	}
@@ -551,43 +543,28 @@ func (m *Manager) Disable(ctx context.Context, name string) error {
 		return err
 	}
 	defer finish()
-	m.mu.Lock()
+	return m.disable(ctx, name)
+}
+
+// disable is also used by Uninstall, which already owns the change.
+func (m *Manager) disable(ctx context.Context, name string) error {
+	m.mu.RLock()
 	inst, ok := m.instances[name]
 	if !ok {
-		m.mu.Unlock()
+		m.mu.RUnlock()
 		return ErrPluginNotFound
 	}
 	if !inst.enabled {
-		m.mu.Unlock()
+		m.mu.RUnlock()
 		return nil
 	}
-	m.mu.Unlock()
+	m.mu.RUnlock()
 	if err := m.setEnabledOption(ctx, name, false); err != nil {
 		return err
 	}
-	m.mu.Lock()
-	if m.instances[name] != inst {
-		m.mu.Unlock()
-		return ErrPluginNotFound
-	}
-	rt := inst.rt
-	inst.rt = nil
-	jobRt := inst.jobRt
-	inst.jobRt = nil
-	inst.enabled = false
-	inst.state = "disabled"
-	inst.health = "disabled"
-	inst.updatedAt = time.Now()
-	m.refreshHostInfoLocked()
-	m.mu.Unlock()
-	if jobRt != nil {
-		jobRt.close()
-	}
+	m.stopRuntime(name)
 	if m.cfg.Jobs != nil {
 		_ = m.cfg.Jobs.PausePlugin(ctx, name)
-	}
-	if rt != nil {
-		rt.close()
 	}
 	m.audit(ctx, "plugin_disable", map[string]any{"plugin": name, "version": inst.info.Version})
 	m.persistMeta(ctx, inst)
@@ -611,74 +588,79 @@ func (m *Manager) Reload(ctx context.Context, name string) error {
 	}
 	wasEnabled := old.enabled
 	m.mu.RUnlock()
-	info, err := loadManifest(filepath.Join(m.cfg.Dir, name), name)
+	info, err := loadManifest(filepath.Join(m.pluginDir(), name), name)
 	if err != nil {
-		m.markDegraded(name, err.Error())
-		return err
+		return m.changeFailed(ctx, old, err)
 	}
 	next, prepErr := m.prepareInstance(ctx, name, info)
 	if prepErr != nil {
-		m.markDegraded(name, prepErr.Error())
-		m.persistMeta(ctx, next)
-		return prepErr
+		return m.changeFailed(ctx, old, prepErr)
 	}
 	if wasEnabled {
 		if err := m.startInstance(ctx, next); err != nil {
-			m.markDegraded(name, err.Error())
-			m.persistMeta(ctx, next)
-			return err
+			return m.changeFailed(ctx, old, err)
 		}
 	}
-	if !wasEnabled {
-		next.state = "disabled"
-		next.health = "disabled"
-		next.enabled = false
+	if err := m.replaceInstance(name, next); err != nil {
+		return err
 	}
-	m.replaceInstance(name, next)
 	m.audit(ctx, "plugin_reload", map[string]any{"plugin": name, "version": info.Version})
 	m.persistMeta(ctx, next)
 	return nil
 }
 
-func (m *Manager) setInstanceState(name, state, health, lastErr string) {
+// Persist the instance still visible to dispatch, including its original
+// version and configuration. A running VM can continue serving degraded.
+func (m *Manager) changeFailed(ctx context.Context, inst *instance, err error) error {
+	msg := err.Error()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if inst, ok := m.instances[name]; ok {
-		inst.state = state
-		inst.health = health
-		inst.lastErr = lastErr
-		inst.updatedAt = time.Now()
-	}
-}
-
-func (m *Manager) markDegraded(name, lastErr string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if inst, ok := m.instances[name]; ok {
+	if inst.enabled {
 		inst.health = "degraded"
-		inst.lastErr = lastErr
-		inst.updatedAt = time.Now()
+	} else {
+		inst.state, inst.health = "error", "error"
+	}
+	inst.lastErr = msg
+	inst.updatedAt = time.Now()
+	m.mu.Unlock()
+	m.persistMeta(ctx, inst)
+	return err
+}
+
+func closeRuntimes(rt, jobRt *runtime) {
+	if jobRt != nil {
+		jobRt.close()
+	}
+	if rt != nil {
+		rt.close()
 	}
 }
 
-func (m *Manager) replaceInstance(name string, next *instance) {
+func (m *Manager) replaceInstance(name string, next *instance) error {
 	m.mu.Lock()
 	old := m.instances[name]
 	if old != nil {
 		next.installedAt = old.installedAt
 	} else {
-		next.installedAt = time.Now()
+		// Concurrent installs of distinct plugins may both pass PlanInstall.
+		if len(m.instances) >= maxPlugins {
+			m.mu.Unlock()
+			closeRuntimes(next.rt, next.jobRt)
+			return ErrInstallBlocked
+		}
+		if next.installedAt.IsZero() {
+			next.installedAt = time.Now()
+		}
+		m.order = append(m.order, name)
+		sort.Strings(m.order)
 	}
 	next.updatedAt = time.Now()
 	m.instances[name] = next
 	m.refreshHostInfoLocked()
 	m.mu.Unlock()
-	if old != nil && old.rt != nil && old.rt != next.rt {
-		old.rt.close()
+	if old != nil {
+		closeRuntimes(old.rt, old.jobRt)
 	}
-	if old != nil && old.jobRt != nil && old.jobRt != next.jobRt {
-		old.jobRt.close()
-	}
+	return nil
 }
 
 // Close stops the event worker and releases every VM.
