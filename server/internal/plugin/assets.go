@@ -3,10 +3,10 @@ package plugin
 import (
 	"context"
 	"io"
+	"io/fs"
 	"mime"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -91,49 +91,46 @@ func (m *Manager) AssetHandler(theme ThemeHead) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		clean := path.Clean("/" + rel)
-		// Control characters and NUL have no business in an asset name and can
-		// confuse a downstream path consumer; unicode is fine (plugin authors may
-		// ship non-ASCII filenames).
-		if clean == "/" || hasDotDotSegment(clean) || strings.Contains(clean, "\\") ||
-			strings.ContainsFunc(clean, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		// Validate the decoded URL before any path normalization can erase "..".
+		// Keep the filesystem anchored to handles. EvalSymlinks walks unrelated
+		// ancestors (including Windows reparse points) and leaves a check/open race.
+		assets = strings.TrimSuffix(assets, "/")
+		if !fs.ValidPath(rel) || !fs.ValidPath(assets) || assets == "." ||
+			strings.ContainsAny(rel, "\\:") || strings.ContainsAny(assets, "\\:") ||
+			strings.ContainsFunc(rel, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
 			http.NotFound(w, r)
 			return
 		}
-		base := filepath.Join(root, filepath.FromSlash(assets))
-		full := filepath.Join(base, filepath.FromSlash(strings.TrimPrefix(clean, "/")))
-		if relPath, err := filepath.Rel(base, full); err != nil || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
-			http.NotFound(w, r)
-			return
-		}
-		// Resolve symlinks before the containment check: a symlinked
-		// directory inside the assets root must not escape it.
-		realBase, err := filepath.EvalSymlinks(base)
+		dir, err := os.OpenRoot(root)
 		if err != nil {
 			http.NotFound(w, r)
 			return
 		}
-		realFull, err := filepath.EvalSymlinks(full)
+		defer dir.Close()
+		base, err := dir.OpenRoot(filepath.FromSlash(assets))
 		if err != nil {
 			http.NotFound(w, r)
 			return
 		}
-		if relPath, err := filepath.Rel(realBase, realFull); err != nil || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
+		defer base.Close()
+		nameOnDisk := filepath.FromSlash(rel)
+		lst, err := base.Lstat(nameOnDisk)
+		if err != nil || !lst.Mode().IsRegular() || lst.Size() > maxAssetBytes {
 			http.NotFound(w, r)
 			return
 		}
-		lst, err := os.Lstat(full)
-		if err != nil || !lst.Mode().IsRegular() || lst.Mode()&os.ModeSymlink != 0 || lst.Size() > maxAssetBytes {
-			http.NotFound(w, r)
-			return
-		}
-		f, err := os.Open(full)
+		f, err := base.Open(nameOnDisk)
 		if err != nil {
 			http.NotFound(w, r)
 			return
 		}
 		defer f.Close()
-		ctype := mime.TypeByExtension(filepath.Ext(full))
+		st, err := f.Stat()
+		if err != nil || !os.SameFile(lst, st) || !st.Mode().IsRegular() || st.Size() > maxAssetBytes {
+			http.NotFound(w, r)
+			return
+		}
+		ctype := mime.TypeByExtension(filepath.Ext(nameOnDisk))
 		if ctype == "" {
 			ctype = "application/octet-stream"
 		}
@@ -151,9 +148,9 @@ func (m *Manager) AssetHandler(theme ThemeHead) http.Handler {
 		// window. Iframe URLs also carry ?v=<plugin version>. Revalidating is
 		// also what makes a theme switch take effect on the next load.
 		w.Header().Set("Cache-Control", "public, max-age=0, must-revalidate")
-		if frag, ok := themeFragment(theme, r, lst.Size(), isHTML); ok {
-			data, err := io.ReadAll(f)
-			if err == nil {
+		if frag, ok := themeFragment(theme, r, st.Size(), isHTML); ok {
+			data, err := io.ReadAll(io.LimitReader(f, maxInjectBytes+1))
+			if err == nil && len(data) <= maxInjectBytes {
 				if out, done := injectHead(string(data), frag); done {
 					w.Header().Set("Content-Length", strconv.Itoa(len(out)))
 					_, _ = w.Write([]byte(out))
@@ -166,7 +163,7 @@ func (m *Manager) AssetHandler(theme ThemeHead) http.Handler {
 				return
 			}
 		}
-		http.ServeContent(w, r, filepath.Base(full), time.Time{}, f)
+		http.ServeContent(w, r, filepath.Base(nameOnDisk), time.Time{}, io.NewSectionReader(f, 0, st.Size()))
 	})
 }
 
