@@ -400,10 +400,31 @@ func (m *Mysql) TextureByHash(ctx context.Context, hash string) (id, uid int64, 
 	return
 }
 
+// AccountSnapshot projects the account panel in one round trip. In
+// particular, counting players does not require their texture joins.
+type AccountSnapshot struct {
+	ID                                   int64
+	Nickname, AvatarHash                 string
+	Permission, PlayerLimit, PlayerCount int
+}
+
+func (m *Mysql) AccountSummary(ctx context.Context, uid int64) (AccountSnapshot, error) {
+	var a AccountSnapshot
+	err := m.db.QueryRowContext(ctx, `SELECT u.id,COALESCE(u.nickname,''),u.permission,u.player_limit,COALESCE(t.hash,''),
+ (SELECT COUNT(*) FROM players p WHERE p.uid=u.id)
+ FROM users u LEFT JOIN textures t ON t.id=u.avatar_tid WHERE u.id=?`, uid).Scan(&a.ID, &a.Nickname, &a.Permission, &a.PlayerLimit, &a.AvatarHash, &a.PlayerCount)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return a, err
+}
+
 // TextureUsagePage reads only the columns needed to sum disk usage.
-// Release the connection before the caller stats any files.
+// Release the connection before the caller stats any files. A zero
+// cursor ends a short page without a second empty query.
 func (m *Mysql) TextureUsagePage(ctx context.Context, uid, after int64) ([]string, int64, error) {
-	rows, err := m.db.QueryContext(ctx, "SELECT id, hash FROM textures WHERE uid=? AND id>? ORDER BY id LIMIT 200", uid, after)
+	const size = 200
+	rows, err := m.db.QueryContext(ctx, "SELECT id, hash FROM textures WHERE uid=? AND id>? ORDER BY id LIMIT ?", uid, after, size)
 	if err != nil {
 		return nil, after, err
 	}
@@ -415,6 +436,9 @@ func (m *Mysql) TextureUsagePage(ctx context.Context, uid, after int64) ([]strin
 			return nil, after, err
 		}
 		hashes = append(hashes, hash)
+	}
+	if len(hashes) < size {
+		after = 0
 	}
 	return hashes, after, rows.Err()
 }
@@ -860,6 +884,41 @@ func wrapPlayerCollision(err error) error {
 		return err
 	}
 	return fmt.Errorf("%w: %v", ErrDuplicate, err)
+}
+
+// SetPlayerSlot updates only the requested slot so concurrent skin and cape
+// changes cannot overwrite each other. Owner zero is the admin path.
+func (m *Mysql) SetPlayerSlot(ctx context.Context, pid, owner int64, kind string, tid int64) error {
+	var col string
+	switch kind {
+	case "skin":
+		col = "tid_skin"
+	case "cape":
+		col = "tid_cape"
+	default:
+		return errors.New("store: invalid texture slot")
+	}
+	where := " WHERE id=?"
+	args := []any{pid}
+	if owner != 0 {
+		where += " AND uid=?"
+		args = append(args, owner)
+	}
+	res, err := m.db.ExecContext(ctx, "UPDATE players SET "+col+"=?"+where, append([]any{nullableTID(tid)}, args...)...)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n != 0 {
+		return err
+	}
+	// MySQL normally reports changed rows, so a no-op is also zero.
+	var exists int
+	err = m.db.QueryRowContext(ctx, "SELECT 1 FROM players"+where, args...).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
 }
 
 // SetPlayerTextures points a player at texture ids (0 = clear).

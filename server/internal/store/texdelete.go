@@ -4,11 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
-
 	"errors"
 	"fmt"
-	"skin-nexus/server/internal/dbx"
 	"time"
+
+	"skin-nexus/server/internal/dbx"
 )
 
 // ErrTextureInUse: characters, a closet entry or an avatar still points at the

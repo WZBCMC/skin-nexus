@@ -186,24 +186,10 @@ func (b *Backend) handleAdminPlayerTextures(w http.ResponseWriter, r *http.Reque
 			return
 		}
 	}
-	if _, err := b.Store.PlayerByID(r.Context(), pid); errors.Is(err, store.ErrNotFound) {
+	if err := b.Store.SetPlayerSlot(r.Context(), pid, 0, req.Type, req.TextureID); errors.Is(err, store.ErrNotFound) {
 		writeErrCode(w, http.StatusNotFound, "player not found", account.CodeNotFound)
 		return
 	} else if err != nil {
-		writeErrCode(w, http.StatusInternalServerError, "db error", i18n.MsgInternal)
-		return
-	}
-	skinTid, capeTid, err := b.Store.PlayerTextureIDs(r.Context(), pid)
-	if err != nil {
-		writeErrCode(w, http.StatusInternalServerError, "db error", i18n.MsgInternal)
-		return
-	}
-	if req.Type == "skin" {
-		skinTid = req.TextureID
-	} else {
-		capeTid = req.TextureID
-	}
-	if err := b.Store.SetPlayerTextures(r.Context(), pid, skinTid, capeTid); err != nil {
 		writeErrCode(w, http.StatusInternalServerError, "update failed", i18n.MsgInternal)
 		return
 	}

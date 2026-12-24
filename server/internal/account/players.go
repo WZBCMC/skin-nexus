@@ -12,15 +12,14 @@ import (
 	"skin-nexus/server/internal/ygg"
 )
 
-func (s *Service) playerLimit(ctx context.Context, uid int64) int {
-	limit := s.MaxChars
-	if limit <= 0 {
-		limit = 3
+func (s *Service) playerLimit(n int) int {
+	if n > 0 {
+		return n
 	}
-	if n, err := s.Store.UserPlayerLimit(ctx, uid); err == nil && n > 0 {
-		limit = n
+	if s.MaxChars > 0 {
+		return s.MaxChars
 	}
-	return limit
+	return 3
 }
 
 func (s *Service) ownershipError() *Error {
@@ -133,18 +132,17 @@ func (s *Service) CreatePlayer(ctx context.Context, uid int64, name string, meta
 	if err := s.Store.ValidatePlayerName(ctx, name); err != nil {
 		return PlayerView{}, false, errDomain(CodeInvalidName, err)
 	}
-	existing, err := s.Store.PlayersByUID(ctx, uid)
+	account, err := s.Store.AccountSummary(ctx, uid)
 	if err != nil {
 		return PlayerView{}, false, errf(CodeInternal, "could not read the player", err)
 	}
-	if len(existing) >= s.playerLimit(ctx, uid) {
+	if account.PlayerCount >= s.playerLimit(account.PlayerLimit) {
 		return PlayerView{}, false, errf(CodeLimit, "player limit reached", nil)
 	}
 	pid, uuid, err := s.Store.CreatePlayer(ctx, uid, name)
 	if err != nil {
 		if p, qerr := s.Store.PlayerByName(ctx, name); qerr == nil && p.UID == uid {
-			v, e := s.PlayerView(ctx, uid, p.ID)
-			return v, false, e
+			return s.view(s.playerRow(ctx, p)), false, nil
 		}
 		if errors.Is(err, store.ErrDuplicate) {
 			return PlayerView{}, false, errf(CodeNameTaken, "player name already taken", err)
@@ -177,8 +175,7 @@ func (s *Service) RenamePlayer(ctx context.Context, uid, pid int64, name string,
 		return PlayerView{}, false, e
 	}
 	if p.Name == name {
-		v, e := s.PlayerView(ctx, uid, pid)
-		return v, false, e
+		return s.view(p), false, nil
 	}
 	if ge := s.guard(ctx, "player.rename.check", plugin.EventPayload{
 		UserID: uid, PlayerID: pid, PlayerName: name, IP: meta.IP,
@@ -274,16 +271,10 @@ func (s *Service) SetTexture(ctx context.Context, uid, pid int64, kind string, t
 			return PlayerView{}, errf(CodeTypeMismatch, "texture type does not match this operation", err)
 		}
 	}
-	skinTID, capeTID, err := s.Store.PlayerTextureIDs(ctx, pid)
-	if err != nil {
-		return PlayerView{}, errf(CodeInternal, "could not read the player", err)
-	}
-	if kind == "skin" {
-		skinTID = tid
-	} else {
-		capeTID = tid
-	}
-	if err := s.Store.SetPlayerTextures(ctx, pid, skinTID, capeTID); err != nil {
+	if err := s.Store.SetPlayerSlot(ctx, pid, uid, kind, tid); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return PlayerView{}, s.ownershipError()
+		}
 		return PlayerView{}, errf(CodeInternal, "could not update the appearance", err)
 	}
 	s.audit(ctx, uid, meta, "", "plugin_player_texture", map[string]any{
@@ -297,20 +288,17 @@ func (s *Service) Account(ctx context.Context, uid int64) (AccountView, *Error) 
 	if e := s.ensure(); e != nil {
 		return AccountView{}, e
 	}
-	u, err := s.Store.UserByID(ctx, uid)
+	u, err := s.Store.AccountSummary(ctx, uid)
 	if err != nil {
 		return AccountView{}, errf(CodeInternal, "could not read the account", err)
 	}
-	perm, _ := s.Store.UserPermission(ctx, uid)
-	players, _ := s.Store.PlayersByUID(ctx, uid)
-	avatarHash, _ := s.Store.UserAvatarHash(ctx, uid)
-	avatar := s.avatarURL(avatarHash)
+	avatar := s.avatarURL(u.AvatarHash)
 	if avatar == "" {
 		avatar = siteurl.AvatarUser(uid)
 	}
 	return AccountView{
-		ID: u.ID, Nickname: u.Nickname, Permission: perm,
-		PlayerLimit: s.playerLimit(ctx, uid), PlayerCount: len(players),
+		ID: u.ID, Nickname: u.Nickname, Permission: u.Permission,
+		PlayerLimit: s.playerLimit(u.PlayerLimit), PlayerCount: u.PlayerCount,
 		AvatarURL: avatar, StorageBytes: s.storageBytes(ctx, uid),
 	}, nil
 }
@@ -334,9 +322,6 @@ func (s *Service) storageBytes(ctx context.Context, uid int64) int64 {
 		if err != nil {
 			return 0
 		}
-		if len(hashes) == 0 {
-			return total
-		}
 		after = next
 		for _, hash := range hashes {
 			if ctx.Err() != nil {
@@ -347,6 +332,9 @@ func (s *Service) storageBytes(ctx context.Context, uid int64) int64 {
 					total += fi.Size()
 				}
 			}
+		}
+		if next == 0 {
+			return total
 		}
 	}
 }

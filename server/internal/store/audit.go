@@ -110,8 +110,6 @@ func (m *Mysql) EmailByPlayerName(ctx context.Context, name string) (string, boo
 	return email.String, email.Valid && email.String != "", nil
 }
 
-// GetOption / SetOption persist small runtime state in the options k/v table
-// (union member key rotation, cached server list, etc.).
 // GetOptions reads only the caller's requested keys, including explicit empty values.
 func (m *Mysql) GetOptions(ctx context.Context, keys []string) (map[string]string, error) {
 	out := make(map[string]string, len(keys))
@@ -139,6 +137,7 @@ func (m *Mysql) GetOptions(ctx context.Context, keys []string) (map[string]strin
 	return out, rows.Err()
 }
 
+// GetOption reads one runtime setting, preserving explicit empty values.
 func (m *Mysql) GetOption(ctx context.Context, k string) (string, bool, error) {
 	var v sql.NullString
 	err := m.db.QueryRowContext(ctx, `SELECT v FROM options WHERE k = ?`, k).Scan(&v)

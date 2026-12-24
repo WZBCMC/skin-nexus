@@ -44,6 +44,7 @@ import (
 	"skin-nexus/server/internal/metrics"
 	"skin-nexus/server/internal/migrate"
 	"skin-nexus/server/internal/oidc"
+	"skin-nexus/server/internal/pagecache"
 	"skin-nexus/server/internal/plugin"
 	"skin-nexus/server/internal/publicapi"
 	"skin-nexus/server/internal/ratelimit"
@@ -770,22 +771,12 @@ func main() {
 	// Dashboard storage card: sum of texture files on disk (the textures
 	// table has no size column; schema is frozen — walk the dir instead).
 	// Small file counts (hundreds); no cache needed, failures degrade to "—".
-	admin.StorageBytes = func() (int64, error) {
-		var total int64
-		err := filepath.WalkDir(cfg.TexturesDir, func(_ string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
-				return err
-			}
-			if info, err := d.Info(); err == nil {
-				total += info.Size()
-			}
-			return nil
+	var diskUsage pagecache.Cache[int64]
+	admin.StorageBytes = func(ctx context.Context) (int64, error) {
+		return diskUsage.Get(ctx, 15*time.Second, func(ctx context.Context) (int64, error) {
+			return textureDiskUsage(ctx, cfg.TexturesDir)
 		})
-		return total, err
 	}
-	// Settings panel: env-derived fallbacks; option values win per request.
-	// B4 keys use blessing原名 defaults (config/options.php) so the panel
-	// shows what an un-set option actually behaves as.
 	admin.SettingsDefaults = map[string]string{
 		"site_name":              cfg.SiteName,
 		"server_name":            cfg.ServerName,
