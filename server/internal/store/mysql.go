@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"skin-nexus/server/internal/auth"
 	"skin-nexus/server/internal/dbx"
 	"skin-nexus/server/internal/dialect"
@@ -41,11 +43,12 @@ var ErrModerationBan = errors.New("store: texture banned from republication")
 var ErrForbidden = errors.New("store: forbidden")
 
 type Mysql struct {
-	db        *dbx.DB
-	legacy    *auth.LegacyVerifier // nil = legacy logins rejected
-	now       func() time.Time
-	hashLocks sync.Map      // active content address -> completion channel
-	hashSlots chan struct{} // limits dedicated advisory-lock connections
+	publicCards singleflight.Group
+	db          *dbx.DB
+	legacy      *auth.LegacyVerifier // nil = legacy logins rejected
+	now         func() time.Time
+	hashLocks   sync.Map      // active content address -> completion channel
+	hashSlots   chan struct{} // limits dedicated advisory-lock connections
 }
 
 // Open connects and pings the database, then hands the pool to the store.

@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"skin-nexus/server/internal/dbx"
@@ -111,6 +112,33 @@ func (m *Mysql) EmailByPlayerName(ctx context.Context, name string) (string, boo
 
 // GetOption / SetOption persist small runtime state in the options k/v table
 // (union member key rotation, cached server list, etc.).
+// GetOptions reads only the caller's requested keys, including explicit empty values.
+func (m *Mysql) GetOptions(ctx context.Context, keys []string) (map[string]string, error) {
+	out := make(map[string]string, len(keys))
+	if len(keys) == 0 {
+		return out, nil
+	}
+	args := make([]any, len(keys))
+	for i, k := range keys {
+		args[i] = k
+	}
+	marks := strings.Repeat("?,", len(keys)-1) + "?"
+	rows, err := m.db.QueryContext(ctx, "SELECT k,v FROM options WHERE k IN ("+marks+")", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k string
+		var v sql.NullString
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[k] = v.String
+	}
+	return out, rows.Err()
+}
+
 func (m *Mysql) GetOption(ctx context.Context, k string) (string, bool, error) {
 	var v sql.NullString
 	err := m.db.QueryRowContext(ctx, `SELECT v FROM options WHERE k = ?`, k).Scan(&v)

@@ -1078,16 +1078,11 @@ func main() {
 		stats, _ := landingCache.get(ctx, func(ctx context.Context) (landingStats, error) {
 			var s landingStats
 			var err error
-			if s.Users, err = st.CountUsers(ctx); err != nil {
+			s.Users, s.Players, s.Textures, err = st.HomeCounts(ctx)
+			if err != nil {
 				return s, err
 			}
-			if s.Players, err = st.CountPlayers(ctx); err != nil {
-				return s, err
-			}
-			if s.Textures, err = st.CountTextures(ctx); err != nil {
-				return s, err
-			}
-			rows, _, err := st.SkinlibList(ctx, store.SkinlibOpts{Sort: "likes", Page: 1, PerPage: 8})
+			rows, err := st.FeaturedCards(ctx)
 			if err != nil {
 				return s, err
 			}
