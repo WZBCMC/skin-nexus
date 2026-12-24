@@ -209,9 +209,25 @@ func (c cam) spread(parts []box) (w, h, x, y float64) {
 	return maxX - minX, maxY - minY, minX, minY
 }
 
-// render projects parts with the given camera at pixels-per-unit ratio and
-// returns the composited canvas. Content starts exactly at (pad,pad).
-func render(skin *image.NRGBA, parts []box, c cam, ratio float64, pad int) *image.NRGBA {
+// Frame coordinates are local to each projection. Keeping the same
+// floating-point origin preserves the rounding of UV edges.
+type frame struct {
+	camera     cam
+	w, h, x, y float64
+}
+
+func project(c cam, parts []box) frame {
+	w, h, x, y := c.spread(parts)
+	return frame{c, w, h, x, y}
+}
+
+func (f frame) size(ratio float64) image.Point {
+	return image.Pt(int(math.Ceil(f.w*ratio)), int(math.Ceil(f.h*ratio)))
+}
+
+func (f frame) render(canvas, skin *image.NRGBA, parts []box, ratio float64) {
+	c := f.camera
+	pad := canvas.Rect.Min.X
 	// Painter order: farther parts first (camera at +z looking -z, so
 	// smaller rotated z = farther).
 	type drawn struct {
@@ -229,11 +245,7 @@ func render(skin *image.NRGBA, parts []box, c cam, ratio float64, pad int) *imag
 		}
 	}
 
-	w, h, ominX, ominY := c.spread(parts)
-	// Keep the original pixel coordinates (including rounding at UV edges)
-	// but allocate only the projected rectangle, without the transparent margins.
-	canvas := image.NewNRGBA(image.Rect(pad, pad, pad+int(math.Ceil(w*ratio)), pad+int(math.Ceil(h*ratio))))
-	offX, offY := float64(pad)-ominX*ratio, float64(pad)-ominY*ratio
+	offX, offY := float64(pad)-f.x*ratio, float64(pad)-f.y*ratio
 
 	// HD sheets keep their full resolution: the UV tables are 64-space, so
 	// canonical texel coords are mapped onto the sheet's pixel grid (1024×1024
@@ -320,7 +332,6 @@ func render(skin *image.NRGBA, parts []box, c cam, ratio float64, pad int) *imag
 			}
 		}
 	}
-	return canvas
 }
 
 // backgroundKey mirrors the legacy renderer's "fix for weird rendering
@@ -473,11 +484,12 @@ func RenderAvatar(skin *image.NRGBA, size int, threeD bool) *image.NRGBA {
 		// matching the live legacy probe (skin.example.com ?3d).
 		yaw, pitch = -45, 22
 	}
-	c := newCam(yaw, pitch)
-	w, h, _, _ := c.spread(parts)
-	ratio := float64(size) / math.Max(w, h)
-	pad := int(math.Ceil(float64(size))) // safety offset; content cropped below
-	canvas := render(skin, parts, c, ratio, pad)
+	view := project(newCam(yaw, pitch), parts)
+	ratio := float64(size) / math.Max(view.w, view.h)
+	// Retain the historical origin without allocating the transparent margin.
+	rect := image.Rectangle{Max: view.size(ratio)}.Add(image.Pt(size, size))
+	canvas := image.NewNRGBA(rect)
+	view.render(canvas, skin, parts, ratio)
 	return resizeNearest(canvas, tightBounds(canvas), size, size)
 }
 
@@ -498,16 +510,32 @@ func RenderPreviewAt(skin *image.NRGBA, slim bool, ratio float64) *image.NRGBA {
 		ratio = 10
 	}
 	parts := modelParts(slim, HasLayer2(skin))
-	cf := newCam(-45, 10)
-	back := render(skin, parts, newCam(135, 10), ratio, 0)
-	front := render(skin, parts, cf, ratio, 0)
+	back, front := project(newCam(135, 10), parts), project(newCam(-45, 10), parts)
+	left, right := back.size(ratio), front.size(ratio)
 	hp, vp, ip := int(3*ratio), int(1.5*ratio), int(1.5*ratio)
-	canvas := image.NewNRGBA(image.Rect(0, 0,
-		hp*2+back.Bounds().Dx()+front.Bounds().Dx()+ip*2,
-		vp*2+max(back.Bounds().Dy(), front.Bounds().Dy())))
-	draw.Draw(canvas, image.Rect(hp, vp, hp+back.Bounds().Dx(), vp+back.Bounds().Dy()), back, image.Point{}, draw.Over)
-	draw.Draw(canvas, image.Rect(hp+back.Bounds().Dx()+ip*2, vp,
-		hp+back.Bounds().Dx()+ip*2+front.Bounds().Dx(), vp+front.Bounds().Dy()), front, image.Point{}, draw.Over)
+	canvas := image.NewNRGBA(image.Rect(0, 0, hp*2+left.X+right.X+ip*2, vp*2+max(left.Y, right.Y)))
+	// Regions never overlap. Draw into views of the final pixel buffer
+	// instead of allocating, blending and discarding two temporary images.
+	place := func(view frame, x int, size image.Point) {
+		region := image.NRGBA{
+			Pix:    canvas.Pix[canvas.PixOffset(x, vp):],
+			Stride: canvas.Stride,
+			Rect:   image.Rectangle{Max: size},
+		}
+		view.render(&region, skin, parts, ratio)
+		// draw.Over on a transparent destination used to round through
+		// premultiplied RGBA64. Only partial alpha can change in that conversion.
+		for y := 0; y < size.Y; y++ {
+			row := region.Pix[y*region.Stride:][:size.X*4]
+			for x := 0; x < size.X; x++ {
+				if a := row[4*x+3]; a != 0 && a != 255 {
+					region.SetRGBA64(x, y, region.RGBA64At(x, y))
+				}
+			}
+		}
+	}
+	place(back, hp, left)
+	place(front, hp+left.X+ip*2, right)
 	return canvas
 }
 
