@@ -13,6 +13,7 @@ const (
 	MaxKeys         = 1 << 16
 	maxHitSlots     = 2 << 20 // 16 MiB of int64 backing arrays per Windows
 	sweepIntervalMS = int64(time.Second / time.Millisecond)
+	maxRetryKeys    = 1024 // bounded retry hints, never an admission decision
 )
 
 type bucket struct {
@@ -24,6 +25,7 @@ type Windows struct {
 	requests          map[string]bucket
 	slots             int
 	nextPressureSweep int64
+	rejected          map[string]struct{} // optional, for Limiter.RetryAfter
 }
 
 // Key bounds retained identifiers. A leading NUL separates hashed keys
@@ -54,7 +56,7 @@ func (w *Windows) Take(key string, limit int, window time.Duration) bool {
 	if !ok && len(w.requests) >= MaxKeys {
 		w.sweepOnPressureLocked(now)
 		if len(w.requests) >= MaxKeys {
-			return false
+			return w.rejectCapacityLocked(id)
 		}
 	}
 	oldWindow := b.window
@@ -78,7 +80,7 @@ func (w *Windows) Take(key string, limit int, window time.Duration) bool {
 			}
 			w.sweepOnPressureLocked(now)
 			if w.slots+growth > maxHitSlots {
-				return false
+				return w.rejectCapacityLocked(id)
 			}
 		}
 		w.slots += growth
@@ -88,7 +90,17 @@ func (w *Windows) Take(key string, limit int, window time.Duration) bool {
 	}
 	b.hits = append(b.hits, now)
 	w.requests[id] = b
+	delete(w.rejected, id)
 	return true
+}
+
+// Callers querying a denied request key can retry at the next pressure
+// sweep. Losing an excess hint never admits a request above either budget.
+func (w *Windows) rejectCapacityLocked(id string) bool {
+	if w.rejected != nil && len(w.rejected) < maxRetryKeys {
+		w.rejected[id] = struct{}{}
+	}
+	return false
 }
 
 func (b *bucket) expire(now int64) {
@@ -117,6 +129,7 @@ func (w *Windows) sweepOnPressureLocked(now int64) {
 }
 
 func (w *Windows) sweepLocked(now int64) {
+	clear(w.rejected)
 	for id, b := range w.requests {
 		b.expire(now)
 		if len(b.hits) == 0 {
