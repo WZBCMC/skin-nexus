@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
 )
 
@@ -13,9 +14,12 @@ import (
 // already-compressed payloads are passed through untouched.
 func gzipHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead || r.Header.Get("Range") != "" ||
-			!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") ||
-			!compressiblePath(r.URL.Path) {
+		if !compressiblePath(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Add("Vary", "Accept-Encoding")
+		if r.Method == http.MethodHead || r.Header.Get("Range") != "" || !acceptsGzip(r.Header.Get("Accept-Encoding")) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -23,6 +27,24 @@ func gzipHandler(next http.Handler) http.Handler {
 		defer gw.Close()
 		next.ServeHTTP(gw, r)
 	})
+}
+
+func acceptsGzip(header string) bool {
+	for entry := range strings.SplitSeq(header, ",") {
+		coding, params, _ := strings.Cut(entry, ";")
+		if !strings.EqualFold(strings.TrimSpace(coding), "gzip") {
+			continue
+		}
+		if params == "" {
+			return true
+		}
+		k, v, ok := strings.Cut(params, "=")
+		if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+			weight, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+			return err == nil && weight > 0 && weight <= 1
+		}
+	}
+	return false
 }
 
 func compressiblePath(p string) bool {
@@ -57,7 +79,6 @@ func (w *gzipWriter) WriteHeader(code int) {
 	if code >= 200 && code < 300 && code != http.StatusNoContent && code != http.StatusNotModified {
 		w.gzip = true
 		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Add("Vary", "Accept-Encoding")
 		w.Header().Del("Content-Length")
 		w.Header().Del("ETag") // compressed bytes differ from the identity variant
 		w.zw = gzip.NewWriter(w.ResponseWriter)

@@ -22,8 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
-	"image/png"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -53,6 +51,7 @@ type avatarStore interface {
 }
 
 type avatarDeps struct {
+	renders  renderCache
 	st       avatarStore
 	ts       *texture.Store
 	redirect func(ctx context.Context, hash string, size int, threeD bool) (string, bool)
@@ -204,26 +203,7 @@ func (d *avatarDeps) serveAvatar(w http.ResponseWriter, r *http.Request, hash, t
 			return
 		}
 	}
-	var img *image.NRGBA
-	if hash != "" {
-		if f, err := d.ts.Open(hash); err == nil {
-			skin, lerr := avatargen.LoadSkinReader(f)
-			f.Close()
-			if lerr == nil {
-				img = avatargen.RenderAvatar(skin, size, threeD)
-			}
-		}
-	}
-	if img == nil {
-		def, err := avatargen.DefaultAvatar(size, threeD)
-		if err != nil {
-			slog.Info("avatar: default asset", "error", err)
-			http.Error(w, "default avatar missing", http.StatusInternalServerError)
-			return
-		}
-		img = def
-	}
-	writePNG(w, img, avatarCacheControl(private))
+	d.writeRender(w, r, renderSpec{kind: "avatar", hash: hash, size: size, threeD: threeD, private: private})
 }
 
 func (d *avatarDeps) handleAvatarPlayer(w http.ResponseWriter, r *http.Request) {
@@ -395,18 +375,7 @@ func (d *avatarDeps) servePreview(w http.ResponseWriter, r *http.Request, hash, 
 		http.NotFound(w, r)
 		return
 	}
-	f, err := d.ts.Open(hash)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	defer f.Close()
-	skin, lerr := avatargen.LoadSkinReader(f)
-	if lerr != nil {
-		http.NotFound(w, r)
-		return
-	}
-	ratio := 10.0
+	ratio := 10
 	if r.URL.Query().Get("small") == "1" {
 		ratio = 5
 	}
@@ -414,7 +383,7 @@ func (d *avatarDeps) servePreview(w http.ResponseWriter, r *http.Request, hash, 
 		w.Header().Set("Vary", "Cookie")
 		w.Header().Set("X-Robots-Tag", "noindex")
 	}
-	writePNG(w, avatargen.RenderPreviewAt(skin, slim, ratio), previewCacheControl(private))
+	d.writeRender(w, r, renderSpec{kind: "preview", hash: hash, slim: slim, size: ratio, private: private})
 }
 
 // handleViewerTexture serves the background-normalized sheet used by the
@@ -448,34 +417,22 @@ func (d *avatarDeps) handleViewerTexture(w http.ResponseWriter, r *http.Request)
 		w.Header().Set("Vary", "Cookie")
 		w.Header().Set("X-Robots-Tag", "noindex")
 	}
+	if typ == "skin" {
+		d.writeRender(w, r, renderSpec{kind: "viewer", hash: hash, private: private})
+		return
+	}
 	f, err := d.ts.Open(hash)
 	if err != nil {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	defer f.Close()
-	// The background-keyed UV map only applies to skins; capes keep their
-	// raw bytes even if someone requests this route directly.
-	if typ != "skin" {
-		w.Header().Set("Content-Type", "image/png")
-		w.Header().Set("Cache-Control", cache)
-		http.ServeContent(w, r, "", zeroTime(), f)
-		return
-	}
-	skin, lerr := avatargen.LoadSkinReader(f)
-	if lerr != nil {
-		w.WriteHeader(http.StatusNotFound)
-		return
-	}
-	writePNG(w, avatargen.NormalizeBackground(skin), cache)
-}
-
-func writePNG(w http.ResponseWriter, img image.Image, cache string) {
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("Cache-Control", cache)
-	if err := png.Encode(w, img); err != nil {
-		slog.Info("avatar: encode", "error", err)
+	if !private {
+		w.Header().Set("ETag", `"`+hash+`"`)
 	}
+	http.ServeContent(w, r, "", zeroTime(), f)
 }
 
 // smokePreview runs the preview pipeline on real data: the newest public skin,

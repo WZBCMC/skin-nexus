@@ -1253,7 +1253,8 @@ func resolveBaseURL(getOpt func(key string) (string, bool), envDef string) strin
 
 func textureHandler(ts *texture.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		f, err := ts.Open(r.PathValue("hash"))
+		hash := r.PathValue("hash")
+		f, err := ts.Open(hash)
 		if err != nil {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -1261,6 +1262,7 @@ func textureHandler(ts *texture.Store) http.HandlerFunc {
 		defer f.Close()
 		// Content-addressed: immutable cache is safe (hash = filename).
 		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("ETag", `"`+hash+`"`)
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		http.ServeContent(w, r, "", zeroTime(), f)
 	}
