@@ -53,6 +53,19 @@ type unionStack struct {
 	cfg    union.Config       // resolved config, admin status card reporting
 }
 
+func (u *unionStack) wait() {
+	if u == nil {
+		return
+	}
+	u.names.Stop()
+	if u.signer != nil {
+		u.signer.WaitRotation()
+	}
+	if u.api != nil {
+		u.api.Verifier().WaitJanitor()
+	}
+}
+
 // Enabled reports the live module state (nil-safe).
 func (u *unionStack) Enabled() bool { return u != nil && u.on.Load() }
 
@@ -77,7 +90,7 @@ func (u *unionStack) setEnabled(ctx context.Context, on bool) {
 	u.out.SetEnabled(on)
 	u.signer.SetHubMode(on) // trust statement: off = shared hub key unused
 	if on {
-		go u.signer.StartRotation(ctx, 12*time.Minute) // no-op when already running
+		_ = u.signer.StartRotation(ctx, 12*time.Minute) // no-op when already running
 	}
 }
 
@@ -226,8 +239,11 @@ func newUnionStack(ctx context.Context, st *store.Mysql, cfg *config.Config, ver
 	}
 
 	audit := func(event string, detail map[string]any) {
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+
 		slog.Info("union audit", "event", event, "detail", detail)
-		st.InsertAudit(context.Background(), 0, "union."+event, detail)
+		st.InsertAudit(ctx, 0, "union."+event, detail)
 	}
 
 	ucfg := union.Config{
@@ -273,36 +289,51 @@ func newUnionStack(ctx context.Context, st *store.Mysql, cfg *config.Config, ver
 	// T3.3: member data hooks — profile sync list, UUID remap, queryemail.
 	hooks := union.Hooks{
 		OnServerList: func(list any, version string) {
-			_ = st.SetOption(context.Background(), "union_server_list_version", version)
+			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+
+			_ = st.SetOption(ctx, "union_server_list_version", version)
 			// Legacy skinDomains formula: member hosts feed the texture
 			// whitelist (options-cached like union_server_list).
 			if hosts, ok := unionSkinDomains(list); ok {
-				_ = st.SetOption(context.Background(), "union_skin_domains", strings.Join(hosts, ","))
+				_ = st.SetOption(ctx, "union_skin_domains", strings.Join(hosts, ","))
 			}
 		},
 		OnMemberKeyRotated: func(newKey string) {
-			if err := st.SetOption(context.Background(), "union_member_key", newKey); err != nil {
+			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+
+			if err := st.SetOption(ctx, "union_member_key", newKey); err != nil {
 				audit("member_key_persist_failed", map[string]any{"error": err.Error()})
 				return
 			}
 			audit("member_key_rotated", nil)
 		},
 		OnRemapUUID: func(remap map[string]string) error {
-			applied, skipped, err := st.RemapUUIDs(context.Background(), remap)
+			ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+			defer cancel()
+
+			applied, skipped, err := st.RemapUUIDs(ctx, remap)
 			if err != nil {
 				return err
 			}
 			// true counts (MUA review P1: the old audit logged len(batch)
 			// regardless of rows actually moved)
-			st.InsertAudit(context.Background(), 0, "union_remapuuid_detail",
+			st.InsertAudit(ctx, 0, "union_remapuuid_detail",
 				map[string]interface{}{"applied": applied, "skipped": skipped})
 			return nil
 		},
 		ProfileListFunc: func() (map[string]string, error) {
-			return st.ProfileNameByUUID(context.Background())
+			ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+			defer cancel()
+
+			return st.ProfileNameByUUID(ctx)
 		},
 		QueryEmailFunc: func(name string) (string, bool, error) {
-			return st.EmailByPlayerName(context.Background(), name)
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+
+			return st.EmailByPlayerName(ctx, name)
 		},
 	}
 	unionAPI, err := union.NewAPI(ucfg, out, usigner, grant, hooks, audit)
@@ -314,7 +345,7 @@ func newUnionStack(ctx context.Context, st *store.Mysql, cfg *config.Config, ver
 	// hub verify key: live fetch with cache (UnionHostVerify.php:67), pinned
 	// PEM as fetch-failure fallback (wire unchanged — key source only).
 	unionAPI.Verifier().SetHostKeySource(func() (string, error) {
-		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		return out.HostPublicKey(cctx)
 	})
@@ -328,10 +359,13 @@ func newUnionStack(ctx context.Context, st *store.Mysql, cfg *config.Config, ver
 	// key is persisted to union_kv (the 0004 escape hatch built for exactly
 	// this) and the self-description version follows live rotations too.
 	usigner.OnKeyPersist = func(pemStr, version string) error {
-		if err := st.SetUnionKV(context.Background(), "union_private_key", pemStr); err != nil {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+
+		if err := st.SetUnionKV(ctx, "union_private_key", pemStr); err != nil {
 			return err
 		}
-		if err := st.SetUnionKV(context.Background(), "union_private_key_version", version); err != nil {
+		if err := st.SetUnionKV(ctx, "union_private_key_version", version); err != nil {
 			return err
 		}
 		unionAPI.SetPrivateKeyVersion(version) // keep self-description in step
@@ -340,8 +374,8 @@ func newUnionStack(ctx context.Context, st *store.Mysql, cfg *config.Config, ver
 	// Restore the persisted hub key BEFORE serving: without it every restart
 	// signed with the LOCAL fallback key until the first 10-15min rotation
 	// landed and cross-site clients rejected our profiles in that window.
-	if pemStr, ok, err := st.GetUnionKV(context.Background(), "union_private_key"); err == nil && ok && pemStr != "" {
-		kvVersion, _, _ := st.GetUnionKV(context.Background(), "union_private_key_version")
+	if pemStr, ok, err := st.GetUnionKV(ctx, "union_private_key"); err == nil && ok && pemStr != "" {
+		kvVersion, _, _ := st.GetUnionKV(ctx, "union_private_key_version")
 		if err := usigner.RestoreKey(pemStr, kvVersion); err != nil {
 			audit("signer_key_restore_failed", map[string]any{"error": err.Error()})
 		} else {
@@ -354,7 +388,7 @@ func newUnionStack(ctx context.Context, st *store.Mysql, cfg *config.Config, ver
 	if v := usigner.PrivateKeyVersion(); v != "" {
 		unionAPI.SetPrivateKeyVersion(v)
 	}
-	if v, ok, err := st.GetOption(context.Background(), "union_server_list_version"); err == nil && ok && v != "" {
+	if v, ok, err := st.GetOption(ctx, "union_server_list_version"); err == nil && ok && v != "" {
 		unionAPI.SetServerListVersion(v)
 	}
 
@@ -373,7 +407,9 @@ func newUnionStack(ctx context.Context, st *store.Mysql, cfg *config.Config, ver
 		Timeout:        4 * time.Second,
 		UserAgent:      "SkinNexus/" + version + " (union member)",
 	}), func() bool {
-		return optOrEnvBool(context.Background(), st, "union_resolve_names", cfg.UnionResolveNames)
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		return optOrEnvBool(ctx, st, "union_resolve_names", cfg.UnionResolveNames)
 	}, union.MemberNamesOptions{})
 	u.setEnabled(ctx, enabled)
 	slog.Info("union: stack ready (, hub , queryemail )", "enabled", enabled, "api_root", apiRoot, "query_email", queryEmail)

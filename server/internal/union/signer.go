@@ -54,6 +54,9 @@ type UnionSigner struct {
 	hubMode atomic.Bool                // hot toggle: false = ignore hub keys (union_enabled)
 
 	mu          sync.Mutex
+	loops       sync.WaitGroup
+	stopped     bool
+	publishing  chan struct{} // keep installs and persistence ordered without blocking status readers
 	loopRunning bool
 	suspended   bool
 	day         time.Time // UTC day bucket of the change counter
@@ -97,11 +100,12 @@ var _ ygg.Signer = (*UnionSigner)(nil)
 // then reports ErrNotConfigured while SetKey keeps working.
 func NewUnionSigner(cfg Config, out *Outbound, fallback ygg.Signer, audit AuditFunc) *UnionSigner {
 	s := &UnionSigner{
-		out:      out,
-		fallback: fallback,
-		audit:    audit,
-		now:      time.Now,
-		enabled:  cfg.Enabled,
+		publishing: make(chan struct{}, 1),
+		out:        out,
+		fallback:   fallback,
+		audit:      audit,
+		now:        time.Now,
+		enabled:    cfg.Enabled,
 	}
 	s.hubMode.Store(true) // hub keys allowed until told otherwise
 	return s
@@ -204,6 +208,11 @@ func (s *UnionSigner) KeyFingerprint() string {
 // (restart continuity); a persistence failure is audited and returned while
 // the key stays active.
 func (s *UnionSigner) SetKey(pemStr, version string) error {
+	if !s.Enabled() {
+		return ErrDisabled
+	}
+	s.publishing <- struct{}{}
+	defer func() { <-s.publishing }()
 	sk, err := s.installKey(pemStr, version)
 	if err != nil {
 		return err
@@ -282,12 +291,15 @@ func (s *UnionSigner) StartRotation(ctx context.Context, intervalBase time.Durat
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.stopped || ctx.Err() != nil {
+		return context.Canceled
+	}
 	if s.loopRunning {
 		return errors.New("union: rotation loop already running")
 	}
 	s.rotCtx, s.rotBase = ctx, intervalBase
 	s.loopRunning = true
-	go s.rotationLoop(ctx, intervalBase)
+	s.loops.Go(func() { s.rotationLoop(ctx, intervalBase) })
 	return nil
 }
 
@@ -298,25 +310,41 @@ func (s *UnionSigner) ResumeRotation() error {
 		return ErrDisabled
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if !s.suspended {
+		s.mu.Unlock()
 		return nil
 	}
 	s.suspended = false
 	s.changes = 0
-	s.audit.call("union.signer.rotation.resumed", nil)
-	if s.rotCtx != nil && s.rotCtx.Err() == nil && s.rotBase > 0 && !s.loopRunning {
+	if !s.stopped && s.rotCtx != nil && s.rotCtx.Err() == nil && s.rotBase > 0 && !s.loopRunning {
 		s.loopRunning = true
-		go s.rotationLoop(s.rotCtx, s.rotBase)
+		ctx, base := s.rotCtx, s.rotBase
+		s.loops.Go(func() { s.rotationLoop(ctx, base) })
 	}
+	s.mu.Unlock()
+	s.audit.call("union.signer.rotation.resumed", nil)
 	return nil
+}
+
+// WaitRotation is called after cancelling the process context.
+func (s *UnionSigner) WaitRotation() {
+	s.mu.Lock()
+	s.stopped = true
+	s.mu.Unlock()
+	s.loops.Wait()
 }
 
 // rotationLoop polls with jitter until the context ends or rotation suspends.
 func (s *UnionSigner) rotationLoop(ctx context.Context, base time.Duration) {
+	suspendedExit := false
 	defer func() {
 		s.mu.Lock()
 		s.loopRunning = false
+		// Resume may arrive between setting suspended and the loop unwinding.
+		if suspendedExit && !s.suspended && !s.stopped && ctx.Err() == nil {
+			s.loopRunning = true
+			s.loops.Go(func() { s.rotationLoop(ctx, base) })
+		}
 		s.mu.Unlock()
 	}()
 	for {
@@ -331,7 +359,10 @@ func (s *UnionSigner) rotationLoop(ctx context.Context, base time.Duration) {
 		}
 		if _, err := s.rotateOnce(ctx); err != nil {
 			switch {
-			case errors.Is(err, ErrRotationSuspended), errors.Is(err, ErrDisabled), errors.Is(err, ErrNotConfigured):
+			case errors.Is(err, ErrRotationSuspended):
+				suspendedExit = true
+				return
+			case errors.Is(err, ErrDisabled), errors.Is(err, ErrNotConfigured):
 				return // halt: needs human action or reconfiguration
 			}
 			s.audit.call("union.signer.rotation.error", map[string]any{"error": err.Error()})
@@ -360,6 +391,7 @@ func (s *UnionSigner) rotateOnce(ctx context.Context) (bool, error) {
 	if s.out == nil {
 		return false, ErrNotConfigured
 	}
+	before := s.cur.Load()
 	doc, err := s.out.Privatekey(ctx)
 	if err != nil {
 		return false, err
@@ -373,18 +405,35 @@ func (s *UnionSigner) rotateOnce(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	fp := fingerprint(der)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	select {
+	case s.publishing <- struct{}{}:
+		defer func() { <-s.publishing }()
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	if !s.hubMode.Load() {
+		return false, ErrDisabled
+	}
+	// A key pushed while the hub was responding supersedes this poll.
+	if s.cur.Load() != before {
+		return false, nil
+	}
 	if cur := s.cur.Load(); cur != nil && cur.fp == fp {
 		return false, nil // switch only on fingerprint difference
 	}
 	now := s.now()
+	s.mu.Lock()
+	if s.suspended {
+		s.mu.Unlock()
+		return false, ErrRotationSuspended
+	}
 	if s.changesTodayLocked(now) >= maxKeyChangesPerDay {
 		s.suspended = true
+		changes := s.changes
+		s.mu.Unlock()
 		s.audit.call("union.signer.rotation.suspended", map[string]any{
 			"reason":   "daily_change_budget_exceeded",
-			"changes":  s.changes,
+			"changes":  changes,
 			"limit":    maxKeyChangesPerDay,
 			"previous": s.KeyFingerprint(),
 			"incoming": fp,
@@ -392,11 +441,13 @@ func (s *UnionSigner) rotateOnce(ctx context.Context) (bool, error) {
 		return false, ErrRotationSuspended
 	}
 	s.changes++
+	changes := s.changes
+	s.mu.Unlock()
 	s.cur.Store(&signingKey{key: key, pubPEM: pub, fp: fp, version: doc.PrivateKeyVersion})
 	s.audit.call("union.signer.rotation.switched", map[string]any{
 		"version":     doc.PrivateKeyVersion,
 		"fingerprint": fp,
-		"changes":     s.changes,
+		"changes":     changes,
 	})
 	// Restart continuity: a rotation-landed key must survive a restart just
 	// like a SetKey-landed one. A persist failure keeps the switch (the old
