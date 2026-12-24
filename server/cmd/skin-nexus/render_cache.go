@@ -81,6 +81,15 @@ func (d *avatarDeps) existingRender(hash string, p *renderedPNG) (*renderedPNG, 
 	if hash != "" {
 		f, err := d.ts.Open(hash)
 		if err != nil {
+			// The file check ran without the LRU lock. A re-upload may
+			// already have populated a new render under the same key.
+			c := &d.renders
+			c.mu.Lock()
+			if e := c.entries[p.key]; e != nil && e.Value == p {
+				delete(c.entries, p.key)
+				c.recent.Remove(e)
+			}
+			c.mu.Unlock()
 			return nil, err
 		}
 		f.Close()
