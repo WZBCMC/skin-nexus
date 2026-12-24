@@ -29,9 +29,9 @@ type failRec struct {
 // are milliseconds (UnixMilli) — Seconds() truncation silently zeroed
 // sub-second windows in tests.
 type Limiter struct {
-	mu       sync.Mutex
-	requests map[string][]int64 // key → allowed hit timestamps (unix millis)
+	Windows
 	fails    map[string]failRec
+	done     chan struct{}
 	maxReqs  int
 	window   time.Duration
 	failMax  int
@@ -52,13 +52,13 @@ func New(maxReqs int, window time.Duration, failMax int, failWin time.Duration) 
 		failWin = 15 * time.Minute
 	}
 	l := &Limiter{
-		requests: make(map[string][]int64),
-		fails:    make(map[string]failRec),
-		maxReqs:  maxReqs,
-		window:   window,
-		failMax:  failMax,
-		failWin:  failWin,
-		stop:     make(chan struct{}),
+		done:    make(chan struct{}),
+		fails:   make(map[string]failRec),
+		maxReqs: maxReqs,
+		window:  window,
+		failMax: failMax,
+		failWin: failWin,
+		stop:    make(chan struct{}),
 	}
 	go l.sweepLoop()
 	return l
@@ -67,31 +67,13 @@ func New(maxReqs int, window time.Duration, failMax int, failWin time.Duration) 
 // Allow reports whether a request may proceed for key (sliding window of
 // maxReqs per window) and records the hit when allowed.
 func (l *Limiter) Allow(key string) bool {
-	if l.maxReqs <= 0 {
-		return true
-	}
-	now := time.Now().UnixMilli()
-	cut := now - l.window.Milliseconds()
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	hits := l.requests[key]
-	keep := hits[:0]
-	for _, h := range hits {
-		if h > cut {
-			keep = append(keep, h)
-		}
-	}
-	if len(keep) >= l.maxReqs {
-		l.requests[key] = keep
-		return false
-	}
-	l.requests[key] = append(keep, now)
-	return true
+	return l.Take(key, l.maxReqs, l.window)
 }
 
 // Fail records one failed credential attempt for key (identifier space).
 // failMax failures inside failWin lock the key until the window elapses.
 func (l *Limiter) Fail(key string) {
+	key = Key(key)
 	if l.failMax <= 0 {
 		return
 	}
@@ -99,7 +81,10 @@ func (l *Limiter) Fail(key string) {
 	win := l.failWin.Milliseconds()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	f := l.fails[key]
+	f, ok := l.fails[key]
+	if !ok && len(l.fails) >= MaxKeys {
+		return
+	}
 	if now > f.windowStart+win {
 		f = failRec{windowStart: now}
 	}
@@ -112,15 +97,17 @@ func (l *Limiter) Fail(key string) {
 
 // Locked reports whether key is currently in failure lockout.
 func (l *Limiter) Locked(key string) bool {
+	key = Key(key)
 	now := time.Now().UnixMilli()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	f, ok := l.fails[key]
-	return ok && now < f.lockedUntil
+	return ok && now < f.lockedUntil || !ok && len(l.fails) >= MaxKeys
 }
 
 // Succeed clears failure state for key after a valid credential check.
 func (l *Limiter) Succeed(key string) {
+	key = Key(key)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	delete(l.fails, key)
@@ -129,10 +116,14 @@ func (l *Limiter) Succeed(key string) {
 // RetryAfter returns the remaining lockout seconds (0 = not locked) —
 // feeds the 429 Retry-After header.
 func (l *Limiter) RetryAfter(key string) time.Duration {
+	key = Key(key)
 	now := time.Now().UnixMilli()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	f, ok := l.fails[key]
+	if !ok && len(l.fails) >= MaxKeys {
+		return min(l.failWin, 30*time.Second)
+	}
 	if !ok || now >= f.lockedUntil {
 		return 0
 	}
@@ -142,7 +133,8 @@ func (l *Limiter) RetryAfter(key string) time.Duration {
 // sweepLoop drops stale request timestamps and expired failure records so
 // memory stays bounded by active keys.
 func (l *Limiter) sweepLoop() {
-	t := time.NewTicker(l.window)
+	defer close(l.done)
+	t := time.NewTicker(min(l.window, l.failWin, 30*time.Second))
 	defer t.Stop()
 	for {
 		select {
@@ -155,33 +147,19 @@ func (l *Limiter) sweepLoop() {
 }
 
 func (l *Limiter) sweep(now int64) {
-	cutReq := now - l.window.Milliseconds()
-	cutFail := now - 2*l.failWin.Milliseconds()
+	l.Windows.Sweep(now)
 	win := l.failWin.Milliseconds()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for k, hits := range l.requests {
-		keep := hits[:0]
-		for _, h := range hits {
-			if h > cutReq {
-				keep = append(keep, h)
-			}
-		}
-		if len(keep) == 0 {
-			delete(l.requests, k)
-		} else {
-			l.requests[k] = keep
-		}
-	}
 	for k, f := range l.fails {
-		if f.lockedUntil < cutFail && now > f.windowStart+win {
+		if f.lockedUntil <= now && now > f.windowStart+win {
 			delete(l.fails, k)
 		}
 	}
 }
 
-// Stop terminates the sweeper (tests).
 // Stop halts the sweeper; idempotent (review B P2: double close panicked).
 func (l *Limiter) Stop() {
 	l.stopOnce.Do(func() { close(l.stop) })
+	<-l.done
 }

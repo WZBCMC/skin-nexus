@@ -213,20 +213,23 @@ func (s *Service) SetTokenWindowsResolver(f func(ctx context.Context) TokenWindo
 // keyed by the REQUEST username. Same-username only — shared-IP users
 // (the shared-NAT use case!) are unaffected, unlike a per-IP window.
 type gapGuard struct {
-	mu   sync.Mutex
-	last map[string]time.Time
+	mu        sync.Mutex
+	last      map[string]time.Time
+	nextSweep time.Time
 }
 
 // allow reports whether the key may proceed now; retryAfter is the wait.
 // Stale entries (older than gap*10 or 1h) are swept on write so the map
 // cannot grow unbounded (upstream's Cache entry TTLs at 3600s).
 func (g *gapGuard) allow(key string, now time.Time, gap time.Duration) (bool, time.Duration) {
+	key = ratelimit.Key(key)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.last == nil {
-		g.last = map[string]time.Time{}
+		g.last = make(map[string]time.Time)
 	}
-	if len(g.last) > 4096 {
+	if len(g.last) > 4096 && !now.Before(g.nextSweep) {
+		g.nextSweep = now.Add(time.Second)
 		for k, t := range g.last {
 			if now.Sub(t) > gap*10 || now.Sub(t) > time.Hour {
 				delete(g.last, k)
@@ -234,6 +237,9 @@ func (g *gapGuard) allow(key string, now time.Time, gap time.Duration) (bool, ti
 		}
 	}
 	prev, ok := g.last[key]
+	if !ok && len(g.last) >= ratelimit.MaxKeys {
+		return false, time.Second
+	}
 	if ok {
 		if wait := gap - now.Sub(prev); wait > 0 {
 			return false, wait
