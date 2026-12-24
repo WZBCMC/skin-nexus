@@ -660,12 +660,9 @@ func (s *Service) HasJoined(ctx context.Context, username, serverID, serverIP st
 		return Profile{}, ErrAccessDenied
 	}
 	// Find the most recent live join session for this player.
-	// (Store scan is O(sessions); acceptable — TTL 120s bounds the table.)
-	js, err := s.findLiveJoin(ctx, p, serverID, serverIP)
-	if err != nil {
+	if _, err := s.findLiveJoin(ctx, p, serverID, serverIP); err != nil {
 		return Profile{}, err
 	}
-	_ = js
 	if s.AuthPhase != nil {
 		s.AuthPhase(ctx, plugin.AuthPhaseEvent{Phase: "post_has_joined", UUID: p.UUID, Player: p.Name})
 	}
@@ -673,25 +670,30 @@ func (s *Service) HasJoined(ctx context.Context, username, serverID, serverIP st
 }
 
 func (s *Service) findLiveJoin(ctx context.Context, p Player, serverID, serverIP string) (JoinSession, error) {
-	type scanner interface {
-		FindLiveJoins(ctx context.Context, uuid string, now time.Time) ([]JoinSession, error)
+	return s.matchLiveJoin(ctx, p, serverID, serverIP, ErrSessionNotFound)
+}
+
+func (s *Service) matchLiveJoin(ctx context.Context, p Player, serverID, serverIP string, unsupported error) (JoinSession, error) {
+	acceptIP := func(ip string) bool { return serverIP == "" || ip == "" || sameIP(ip, serverIP) }
+	if sc, ok := s.store.(interface {
+		MatchLiveJoin(context.Context, string, string, time.Time, func(string) bool) (JoinSession, error)
+	}); ok && serverID != "" {
+		return sc.MatchLiveJoin(ctx, p.UUID, serverID, s.now(), acceptIP)
 	}
-	sc, ok := s.store.(scanner)
+	sc, ok := s.store.(interface {
+		FindLiveJoins(context.Context, string, time.Time) ([]JoinSession, error)
+	})
 	if !ok {
-		return JoinSession{}, ErrSessionNotFound
+		return JoinSession{}, unsupported
 	}
 	joins, err := sc.FindLiveJoins(ctx, p.UUID, s.now())
 	if err != nil {
 		return JoinSession{}, err
 	}
 	for _, j := range joins {
-		if serverID != "" && j.ServerID != serverID {
-			continue
+		if (serverID == "" || j.ServerID == serverID) && acceptIP(j.ServerIP) {
+			return j, nil
 		}
-		if serverIP != "" && j.ServerIP != "" && !sameIP(j.ServerIP, serverIP) {
-			continue // fork: IP mismatch -> 204
-		}
-		return j, nil
 	}
 	return JoinSession{}, ErrSessionNotFound
 }
@@ -716,8 +718,19 @@ func (s *Service) LookupByName(ctx context.Context, name string) (Player, error)
 
 // LookupBulk serves api/profiles/minecraft (no properties).
 func (s *Service) LookupBulk(ctx context.Context, names []string) []Player {
+	if batch, ok := s.store.(interface {
+		LookupProfiles(context.Context, []string) ([]Player, error)
+	}); ok {
+		if rows, err := batch.LookupProfiles(ctx, names); err == nil {
+			return rows
+		}
+		// Preserve legacy partial results if one name cannot be bound by the driver.
+	}
 	out := make([]Player, 0, len(names))
 	for _, n := range names {
+		if ctx.Err() != nil {
+			break
+		}
 		if p, err := s.store.PlayerByName(ctx, n); err == nil {
 			out = append(out, p)
 		}

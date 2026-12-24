@@ -41,6 +41,7 @@ func (m *Mysql) ListCloset(ctx context.Context, uid int64) ([]ClosetRow, error) 
 // filtered by type and by alias / texture name / hash. Uploads auto-collect
 // now, so a heavy uploader's closet is as long as their texture list.
 func (m *Mysql) ListClosetPage(ctx context.Context, uid int64, q, typ string, limit, offset int) ([]ClosetRow, int64, error) {
+	limit, offset = listSize(limit), max(offset, 0)
 	where := "c.user_uid = ?"
 	args := []any{uid}
 	if typ == "skin" || typ == "cape" {
@@ -56,7 +57,11 @@ func (m *Mysql) ListClosetPage(ctx context.Context, uid int64, q, typ string, li
 	}
 	from := ` FROM user_closet c LEFT JOIN textures t ON t.id = c.texture_tid WHERE ` + where
 	var total int64
-	if err := m.db.QueryRowContext(ctx, `SELECT COUNT(*)`+from, args...).Scan(&total); err != nil {
+	countFrom := from
+	if len(args) == 1 {
+		countFrom = " FROM user_closet c WHERE c.user_uid = ?"
+	}
+	if err := m.db.QueryRowContext(ctx, "SELECT COUNT(*)"+countFrom, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	page := append(append([]any{}, args...), limit, offset)
@@ -119,6 +124,7 @@ type WearableRow struct {
 // the texture's own name, and the content address.
 func (m *Mysql) WearableTextures(ctx context.Context, uid int64, typ, q string, limit, offset int) ([]WearableRow, int64, error) {
 	d := m.db.Dialect()
+	limit, offset = listSize(limit), max(offset, 0)
 	named := func(col string) string {
 		return `CASE WHEN COALESCE(` + col + `, '') <> '' THEN 0 ELSE 1 END`
 	}

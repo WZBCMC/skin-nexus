@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 
 	"errors"
 	"fmt"
@@ -48,13 +49,36 @@ type DeleteResult struct {
 // must take database row locks only while already holding it — otherwise two
 // orders of acquisition become possible.
 func (m *Mysql) WithHashLock(ctx context.Context, hash string, fn func(context.Context) error) error {
+	// SQLite's write lock does not cover the file operations between SQL
+	// statements. Queue contenders here before reserving any DB connection.
+	done := make(chan struct{})
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		wait, loaded := m.hashLocks.LoadOrStore(hash, done)
+		if !loaded {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-wait.(chan struct{}):
+		}
+	}
+	defer func() { m.hashLocks.Delete(hash); close(done) }()
+
 	acquire, release, supported := m.db.Dialect().SessionLock(5)
 	if !supported {
-		// SQLite has no cross-process advisory lock. Its writers serialise on
-		// the file, so the guarded upload/delete pair cannot interleave inside
-		// one process. Running the CLI against a live server's file is the case
-		// that loses the guard — stop the server first, as SQLite requires.
 		return fn(ctx)
+	}
+	if m.hashSlots != nil {
+		select {
+		case m.hashSlots <- struct{}{}:
+			defer func() { <-m.hashSlots }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	conn, err := m.db.Conn(ctx)
 	if err != nil {
@@ -101,7 +125,10 @@ func (m *Mysql) WithHashLock(ctx context.Context, hash string, fn func(context.C
 	defer func() {
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		_, _ = conn.ExecContext(releaseCtx, m.db.Bind(release), name)
+		if _, err := conn.ExecContext(releaseCtx, m.db.Bind(release), name); err != nil {
+			// A session with an unreleased advisory lock must never reenter the pool.
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
 	}()
 	return fn(ctx)
 }

@@ -400,6 +400,32 @@ func (m *Mysql) TextureByHash(ctx context.Context, hash string) (id, uid int64, 
 	return
 }
 
+// TextureUsagePage reads only the columns needed to sum disk usage.
+// Release the connection before the caller stats any files.
+func (m *Mysql) TextureUsagePage(ctx context.Context, uid, after int64) ([]string, int64, error) {
+	rows, err := m.db.QueryContext(ctx, "SELECT id, hash FROM textures WHERE uid=? AND id>? ORDER BY id LIMIT 200", uid, after)
+	if err != nil {
+		return nil, after, err
+	}
+	defer rows.Close()
+	var hashes []string
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&after, &hash); err != nil {
+			return nil, after, err
+		}
+		hashes = append(hashes, hash)
+	}
+	return hashes, after, rows.Err()
+}
+
+func listSize(n int) int {
+	if n <= 0 {
+		return 50
+	}
+	return min(n, 200)
+}
+
 // ListTextures returns a user's textures.
 func (m *Mysql) ListTextures(ctx context.Context, uid int64) ([]TextureRow, error) {
 	return m.queryTextures(ctx,
@@ -418,6 +444,7 @@ func (m *Mysql) ListTextures(ctx context.Context, uid int64) ([]TextureRow, erro
 // else (including "") means "no type filter" — the caller validates, this stays
 // total: the filter cannot turn into an unbounded scan.
 func (m *Mysql) ListTexturesPage(ctx context.Context, uid int64, q, typ string, limit, offset int) ([]TextureRow, int64, error) {
+	limit, offset = listSize(limit), max(offset, 0)
 	where := "WHERE t.uid = ?"
 	args := []any{uid}
 	if typ == "skin" || typ == "cape" {
@@ -581,25 +608,6 @@ func (m *Mysql) PlayerTextureIDs(ctx context.Context, pid int64) (skin, cape int
 	return s.Int64, c.Int64, err
 }
 
-// PlayerTextureHashes returns the raw texture hashes for legacy-compat
-// endpoints (CustomSkinAPI / USM / legacy-api need hashes, not URLs).
-func (m *Mysql) PlayerTextureHashes(ctx context.Context, pid int64) (skinHash, skinModel, capeHash string, err error) {
-	row := m.db.QueryRowContext(ctx,
-		`SELECT COALESCE(ts.hash,''), COALESCE(ts.model,'default'), COALESCE(tc.hash,'')
-		 FROM players p
-		 LEFT JOIN textures ts ON ts.id = p.tid_skin
-		 LEFT JOIN textures tc ON tc.id = p.tid_cape
-		 WHERE p.id = ?`, pid)
-	err = row.Scan(&skinHash, &skinModel, &capeHash)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = ErrNotFound
-	}
-	return
-}
-
-// ---- admin queries ----
-
-// Counters for the admin overview.
 func (m *Mysql) CountUsers(ctx context.Context) (int, error) {
 	var n int
 	err := m.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&n)
@@ -623,6 +631,7 @@ func (m *Mysql) CountTextures(ctx context.Context) (int, error) {
 // general_ci column collations fold case the same way). Rows carry
 // permission + email_verified for the admin table (B2).
 func (m *Mysql) AdminUsers(ctx context.Context, q string, page, size int) ([]map[string]interface{}, int, error) {
+	size = listSize(size)
 	q = strings.TrimSpace(q)
 	where := ""
 	var args []interface{}
@@ -673,6 +682,7 @@ func (m *Mysql) AdminUsers(ctx context.Context, q string, page, size int) ([]map
 // verdict, 公开/私密 is the listing, and a struck texture always sits at
 // public=0, so the three choices stay mutually meaningful.
 func (m *Mysql) AdminTextures(ctx context.Context, q, typ, state string, page, size int) ([]map[string]interface{}, int, error) {
+	size = listSize(size)
 	d := m.db.Dialect()
 	var cond []string
 	var args []interface{}

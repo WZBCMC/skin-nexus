@@ -74,10 +74,7 @@ func (s *Service) ListPlayers(ctx context.Context, uid int64) ([]Player, *Error)
 }
 
 func (s *Service) playerRow(ctx context.Context, p ygg.Player) Player {
-	// The tids ride in on the same join that produces the hashes (see
-	// store.playerSelect); querying players a second time per row turned a list of
-	// N players into N+1 round trips, and GetPlayer re-enters ListPlayers, so even
-	// a single-player view paid for it.
+	// The same join supplies texture ids and hashes for list and detail.
 	return Player{
 		ID: p.ID, UID: p.UID, Name: p.Name, UUID: p.UUID,
 		SkinTID: p.SkinTID, CapeTID: p.CapeTID,
@@ -86,16 +83,17 @@ func (s *Service) playerRow(ctx context.Context, p ygg.Player) Player {
 }
 
 func (s *Service) GetPlayer(ctx context.Context, uid, pid int64) (Player, *Error) {
-	list, e := s.ListPlayers(ctx, uid)
-	if e != nil {
+	if e := s.ensure(); e != nil {
 		return Player{}, e
 	}
-	for _, p := range list {
-		if p.ID == pid {
-			return p, nil
-		}
+	p, err := s.Store.PlayerByID(ctx, pid)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && p.UID != uid) {
+		return Player{}, s.ownershipError()
 	}
-	return Player{}, s.ownershipError()
+	if err != nil {
+		return Player{}, errf(CodeInternal, "could not read the player", err)
+	}
+	return s.playerRow(ctx, p), nil
 }
 
 func (s *Service) PlayerView(ctx context.Context, uid, pid int64) (PlayerView, *Error) {
@@ -327,20 +325,28 @@ func (s *Service) Limits(ctx context.Context) SiteLimits {
 }
 
 func (s *Service) storageBytes(ctx context.Context, uid int64) int64 {
-	rows, err := s.Store.ListTextures(ctx, uid)
-	if err != nil {
+	if s.Textures == nil {
 		return 0
 	}
-	var total int64
-	for _, tx := range rows {
-		if s.Textures == nil {
-			break
+	var total, after int64
+	for {
+		hashes, next, err := s.Store.TextureUsagePage(ctx, uid, after)
+		if err != nil {
+			return 0
 		}
-		if p, err := s.Textures.Path(tx.Hash); err == nil {
-			if fi, err := os.Stat(p); err == nil {
-				total += fi.Size()
+		if len(hashes) == 0 {
+			return total
+		}
+		after = next
+		for _, hash := range hashes {
+			if ctx.Err() != nil {
+				return 0
+			}
+			if p, err := s.Textures.Path(hash); err == nil {
+				if fi, err := os.Stat(p); err == nil {
+					total += fi.Size()
+				}
 			}
 		}
 	}
-	return total
 }

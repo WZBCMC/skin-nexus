@@ -19,6 +19,7 @@ import (
 // q (optional) matches player name, owner nickname, or exact owner uid when
 // numeric. uidFilter > 0 narrows to one owner (texture picker support).
 func (m *Mysql) AdminPlayers(ctx context.Context, q string, uidFilter int64, page, size int) ([]map[string]interface{}, int, error) {
+	size = listSize(size)
 	q = strings.TrimSpace(q)
 	where := ""
 	var args []interface{}

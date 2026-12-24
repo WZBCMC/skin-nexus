@@ -296,9 +296,11 @@ func dsnFor(e dialect.Engine, dsn string) (driver string, out string, tune func(
 			db.SetConnMaxLifetime(30 * time.Minute)
 			db.SetMaxOpenConns(24)
 			db.SetMaxIdleConns(8)
+			db.SetConnMaxIdleTime(5 * time.Minute)
 		}, nil
 	case dialect.Postgres:
 		return e.Driver(), dsn, func(db *sql.DB) {
+			db.SetConnMaxIdleTime(5 * time.Minute)
 			db.SetConnMaxLifetime(30 * time.Minute)
 			db.SetMaxOpenConns(24)
 			db.SetMaxIdleConns(8)
@@ -343,7 +345,10 @@ func sqliteDSN(dsn string) string {
 	}
 	q := []string{"_pragma=busy_timeout(5000)", "_pragma=foreign_keys(1)", "_pragma=synchronous(NORMAL)"}
 	if !isMemoryPath(p) {
-		q = append(q, "_pragma=journal_mode(WAL)")
+		// Claim the writer before a read-modify-write transaction reads its
+		// snapshot. A deferred upgrade can fail with SQLITE_BUSY_SNAPSHOT
+		// immediately even with busy_timeout configured. WAL readers stay concurrent.
+		q = append(q, "_pragma=journal_mode(WAL)", "_txlock=immediate")
 	}
 	return p + "?" + strings.Join(q, "&")
 }

@@ -14,6 +14,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"skin-nexus/server/internal/auth"
@@ -40,9 +41,11 @@ var ErrModerationBan = errors.New("store: texture banned from republication")
 var ErrForbidden = errors.New("store: forbidden")
 
 type Mysql struct {
-	db     *dbx.DB
-	legacy *auth.LegacyVerifier // nil = legacy logins rejected
-	now    func() time.Time
+	db        *dbx.DB
+	legacy    *auth.LegacyVerifier // nil = legacy logins rejected
+	now       func() time.Time
+	hashLocks sync.Map      // active content address -> completion channel
+	hashSlots chan struct{} // limits dedicated advisory-lock connections
 }
 
 // Open connects and pings the database, then hands the pool to the store.
@@ -61,7 +64,12 @@ func Open(engine, dsn string, legacy *auth.LegacyVerifier) (*Mysql, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Mysql{db: db, legacy: legacy, now: time.Now}, nil
+	m := &Mysql{db: db, legacy: legacy, now: time.Now}
+	if db.Engine() != dialect.SQLite {
+		// Each advisory lock pins one session, and the work needs a second one.
+		m.hashSlots = make(chan struct{}, max(1, db.Stats().MaxOpenConnections/2))
+	}
+	return m, nil
 }
 
 // Engine reports which SQL dialect this store speaks (tests and the migrate

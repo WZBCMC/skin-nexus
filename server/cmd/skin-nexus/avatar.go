@@ -43,7 +43,6 @@ const skinSessionCookie = "skin_session"
 type avatarStore interface {
 	previewAuthStore
 	PlayerByName(ctx context.Context, name string) (ygg.Player, error)
-	PlayerTextureHashes(ctx context.Context, pid int64) (skinHash, skinModel, capeHash string, err error)
 	UserAvatarTID(ctx context.Context, uid int64) (int64, error)
 	TextureByTID(ctx context.Context, tid int64) (hash, typ string, slim bool, err error)
 	TextureMetaByHash(ctx context.Context, hash string) (typ string, slim bool, err error)
@@ -231,7 +230,7 @@ func (d *avatarDeps) handleAvatarPlayer(w http.ResponseWriter, r *http.Request) 
 	name := r.PathValue("name")
 	p, err := d.st.PlayerByName(r.Context(), name)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, ygg.ErrProfileNotFound) {
 			http.NotFound(w, r)
 			return
 		}
@@ -239,12 +238,7 @@ func (d *avatarDeps) handleAvatarPlayer(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "db error", http.StatusInternalServerError)
 		return
 	}
-	skinHash, _, _, err := d.st.PlayerTextureHashes(r.Context(), p.ID)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		http.Error(w, "db error", http.StatusInternalServerError)
-		return
-	}
-	d.serveAvatar(w, r, skinHash, "skin", r.URL.Query().Has("3d"), false)
+	d.serveAvatar(w, r, p.SkinHash, "skin", r.URL.Query().Has("3d"), false)
 }
 
 // handleAvatarUser serves the face an account chose to present. Identity routes
