@@ -2,12 +2,6 @@ package union
 
 import (
 	"context"
-	"crypto"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/sha1"
-	"crypto/sha256"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	mrand "math/rand"
@@ -67,9 +61,7 @@ type UnionSigner struct {
 
 // signingKey is one immutable key state; swaps are atomic.
 type signingKey struct {
-	key     *rsa.PrivateKey
-	pubPEM  string
-	fp      string
+	signer  *ygg.LocalSigner
 	version string
 }
 
@@ -163,7 +155,7 @@ func (s *UnionSigner) SignValue(value string) (string, error) {
 		return "", ErrDisabled
 	}
 	if k := s.hubKey(); k != nil { // one-way switch: new signatures use the new key
-		return signSHA1(k.key, value)
+		return k.signer.SignValue(value)
 	}
 	if s.fallback != nil {
 		return s.fallback.SignValue(value)
@@ -177,7 +169,7 @@ func (s *UnionSigner) PublicKeyPEM() string {
 		return ""
 	}
 	if k := s.hubKey(); k != nil {
-		return k.pubPEM
+		return k.signer.PublicKeyPEM()
 	}
 	if s.fallback != nil {
 		return s.fallback.PublicKeyPEM()
@@ -192,7 +184,7 @@ func (s *UnionSigner) KeyFingerprint() string {
 		return ""
 	}
 	if k := s.hubKey(); k != nil {
-		return k.fp
+		return k.signer.KeyFingerprint()
 	}
 	if s.fallback != nil {
 		return s.fallback.KeyFingerprint()
@@ -217,7 +209,7 @@ func (s *UnionSigner) SetKey(pemStr, version string) error {
 	if err != nil {
 		return err
 	}
-	s.audit.call("union.signer.key.set", map[string]any{"version": version, "fingerprint": sk.fp})
+	s.audit.call("union.signer.key.set", map[string]any{"version": version, "fingerprint": sk.signer.KeyFingerprint()})
 	return s.persistKey(pemStr, version)
 }
 
@@ -232,7 +224,7 @@ func (s *UnionSigner) RestoreKey(pemStr, version string) error {
 	if err != nil {
 		return err
 	}
-	s.audit.call("union.signer.key.restored", map[string]any{"version": version, "fingerprint": sk.fp})
+	s.audit.call("union.signer.key.restored", map[string]any{"version": version, "fingerprint": sk.signer.KeyFingerprint()})
 	return nil
 }
 
@@ -245,11 +237,11 @@ func (s *UnionSigner) installKey(pemStr, version string) (*signingKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("union: signing key: %w", err)
 	}
-	pub, der, err := publicPEM(&key.PublicKey)
+	signer, err := ygg.NewSignerFromKey(key)
 	if err != nil {
 		return nil, err
 	}
-	sk := &signingKey{key: key, pubPEM: pub, fp: fingerprint(der), version: version}
+	sk := &signingKey{signer: signer, version: version}
 	s.cur.Store(sk)
 	return sk, nil
 }
@@ -400,11 +392,11 @@ func (s *UnionSigner) rotateOnce(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("union: hub private key rejected: %w", err)
 	}
-	pub, der, err := publicPEM(&key.PublicKey)
+	signer, err := ygg.NewSignerFromKey(key)
 	if err != nil {
 		return false, err
 	}
-	fp := fingerprint(der)
+	fp := signer.KeyFingerprint()
 	select {
 	case s.publishing <- struct{}{}:
 		defer func() { <-s.publishing }()
@@ -418,7 +410,7 @@ func (s *UnionSigner) rotateOnce(ctx context.Context) (bool, error) {
 	if s.cur.Load() != before {
 		return false, nil
 	}
-	if cur := s.cur.Load(); cur != nil && cur.fp == fp {
+	if cur := s.cur.Load(); cur != nil && cur.signer.KeyFingerprint() == fp {
 		return false, nil // switch only on fingerprint difference
 	}
 	now := s.now()
@@ -443,7 +435,7 @@ func (s *UnionSigner) rotateOnce(ctx context.Context) (bool, error) {
 	s.changes++
 	changes := s.changes
 	s.mu.Unlock()
-	s.cur.Store(&signingKey{key: key, pubPEM: pub, fp: fp, version: doc.PrivateKeyVersion})
+	s.cur.Store(&signingKey{signer: signer, version: doc.PrivateKeyVersion})
 	s.audit.call("union.signer.rotation.switched", map[string]any{
 		"version":     doc.PrivateKeyVersion,
 		"fingerprint": fp,
@@ -474,22 +466,4 @@ func (s *UnionSigner) changesTodayLocked(now time.Time) int {
 		s.changes = 0
 	}
 	return s.changes
-}
-
-// signSHA1 is RSA-SHA1 (PKCS#1 v1.5) over the value, Base64 out — identical
-// to ygg.LocalSigner.SignValue.
-func signSHA1(key *rsa.PrivateKey, value string) (string, error) {
-	digest := sha1.Sum([]byte(value))
-	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA1, digest[:])
-	if err != nil {
-		return "", err
-	}
-	return base64.StdEncoding.EncodeToString(sig), nil
-}
-
-// fingerprint is the SHA-256 prefix of the DER public key — byte-compatible
-// with ygg.fingerprint (kept local: unexported there).
-func fingerprint(der []byte) string {
-	h := sha256.Sum256(der)
-	return fmt.Sprintf("SHA256:%x", h[:8])
 }
