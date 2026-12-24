@@ -135,6 +135,7 @@ type Manager struct {
 	cancelWork context.CancelFunc
 	workers    sync.WaitGroup
 	changing   map[string]chan struct{}
+	reserved   int // first installations awaiting publication
 	closeOnce  sync.Once
 	limits     *routeLimits
 	hostInfo   atomic.Pointer[HostInfo]
@@ -257,6 +258,14 @@ func (m *Manager) Load(dir string) error {
 	}
 	m.cfg.Dir = dir
 	m.mu.Unlock()
+	if err := m.recoverSwaps(m.ctx); err != nil {
+		return err
+	}
+	if m.cfg.Jobs != nil {
+		if err := m.cfg.Jobs.RecoverExpiredLeases(m.ctx, time.Now()); err != nil {
+			return err
+		}
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -281,14 +290,23 @@ func (m *Manager) Load(dir string) error {
 		}
 		func() {
 			defer finish()
-			// A broken plugin is reported in List and does not stop discovery.
-			inst, loadErr := m.loadOne(m.ctx, e.Name(), m.enabledOption(m.ctx, e.Name()))
-			inst.loadFailed = loadErr != nil
-			if err := m.replaceInstance(e.Name(), inst); err == nil {
-				if err := m.syncInstance(m.ctx, inst); err != nil {
-					syncErr = errors.Join(syncErr, fmt.Errorf("reconcile %s: %w", e.Name(), err))
-				}
+			release, err := m.reserveInstance(e.Name())
+			if err != nil {
+				syncErr = errors.Join(syncErr, err)
+				return
 			}
+			defer release()
+			// A broken plugin is reported in List and does not stop discovery.
+			inst, loadErr := m.loadOne(m.ctx, e.Name(), m.enabledOption(m.ctx, e.Name()), nil)
+			inst.loadFailed = loadErr != nil
+			if err := m.syncInstance(m.ctx, inst); err != nil {
+				syncErr = errors.Join(syncErr, fmt.Errorf("reconcile %s: %w", e.Name(), err))
+				closeRuntimes(inst.rt, inst.jobRt)
+				inst.rt, inst.jobRt = nil, nil
+				inst.enabled, inst.loadFailed = false, true
+				inst.state, inst.health, inst.lastErr = "error", "error", err.Error()
+			}
+			m.replaceInstance(e.Name(), inst)
 		}()
 	}
 	return syncErr
@@ -302,13 +320,13 @@ func (m *Manager) pluginDir() string {
 
 // loadOne builds a candidate inside beginChange. Only startup publishes
 // broken plugins. An unsuccessful upgrade must leave stored config intact.
-func (m *Manager) loadOne(ctx context.Context, name string, enabled bool) (*instance, error) {
+func (m *Manager) loadOne(ctx context.Context, name string, enabled bool, origin *bundleOrigin) (*instance, error) {
 	info, err := loadManifest(filepath.Join(m.pluginDir(), name), name)
 	var inst *instance
 	if err != nil {
 		inst = &instance{info: Info{Manifest: Manifest{Name: name}}, jobSem: make(chan struct{}, 1)}
 	} else {
-		inst, err = m.prepareInstance(ctx, name, info)
+		inst, err = m.prepareInstance(ctx, name, info, origin)
 		if err == nil && enabled {
 			err = m.startInstance(ctx, inst)
 		}
@@ -325,7 +343,7 @@ func (m *Manager) loadOne(ctx context.Context, name string, enabled bool) (*inst
 // prepareInstance parses the manifest config (and minServer) without starting
 // a VM. A config/minServer failure still leaves the schema on the instance so
 // the admin can fix config and retry.
-func (m *Manager) prepareInstance(ctx context.Context, name string, info Info) (*instance, error) {
+func (m *Manager) prepareInstance(ctx context.Context, name string, info Info, origin *bundleOrigin) (*instance, error) {
 	inst := &instance{info: info, state: "disabled", health: "disabled", config: newConfigState(nil), jobSem: make(chan struct{}, 1)}
 	if m.cfg.HostVersion != "" {
 		if err := info.CheckMinServer(m.cfg.HostVersion); err != nil {
@@ -339,13 +357,31 @@ func (m *Manager) prepareInstance(ctx context.Context, name string, info Info) (
 		if meta, ok, err := st.GetPluginMeta(ctx, name); err != nil {
 			return inst, err
 		} else if ok {
-			if meta.Version == info.Version {
-				inst.source, inst.trust, inst.signer, inst.checksum = meta.Source, meta.Trust, meta.Signer, meta.Checksum
+			if origin == nil && (meta.Checksum != "" || meta.Trust != "" || meta.Signer != "") {
+				stored, err := m.managedOrigin(name, meta)
+				if err != nil {
+					return inst, err
+				}
+				origin = &stored
 			}
 			if !meta.InstalledAt.IsZero() {
 				inst.installedAt = meta.InstalledAt
 			}
 		}
+	}
+	if origin == nil && m.platformStore() == nil {
+		var stored bundleOrigin
+		if err := readRecord(m.swapPath("origins", name), &stored); err == nil {
+			origin = &stored
+		} else if !os.IsNotExist(err) {
+			return inst, err
+		}
+	}
+	if origin != nil {
+		if err := origin.verify(name, info.Version, info.Dir); err != nil {
+			return inst, err
+		}
+		inst.source, inst.trust, inst.signer, inst.checksum = origin.Source, origin.Trust, origin.Signer, origin.Checksum
 	}
 	if info.Config != nil {
 		schema, cfg, err := m.loadConfig(ctx, name, info)
@@ -372,32 +408,6 @@ func (m *Manager) startInstance(ctx context.Context, inst *instance) error {
 	rt, err := newRuntime(ctx, inst.info, m.cfg.timeouts(), m.logSink, inst.config, storeSvc, m.HostInfo, m.accountService, m.cfg.Jobs)
 	if err != nil {
 		return err
-	}
-	if inst.info.Store != nil && inst.info.Store.SchemaVersion > 0 {
-		if st == nil {
-			rt.close()
-			return ErrPluginNoStore
-		}
-		latest, err := st.PluginMigrationLatest(ctx, inst.info.Name)
-		if err != nil {
-			rt.close()
-			return err
-		}
-		to := inst.info.Store.SchemaVersion
-		if latest > to {
-			rt.close()
-			return fmt.Errorf("plugin schema version %d is newer than manifest %d", latest, to)
-		}
-		if latest < to {
-			if err := rt.runMigrations(ctx, latest, to); err != nil {
-				rt.close()
-				return fmt.Errorf("plugin migration %d->%d: %w", latest, to, err)
-			}
-			if err := st.RecordPluginMigration(ctx, inst.info.Name, to); err != nil {
-				rt.close()
-				return err
-			}
-		}
 	}
 	// A write from a JS route may synchronously call every plugin's guards.
 	// Keep those callbacks out of all VMs that can initiate such a write,
@@ -505,24 +515,70 @@ func (m *Manager) workContext(parent context.Context, budget time.Duration) (con
 // Called under the per-plugin change lock, including startup and retries
 // of an already committed Enable/Disable.
 func (m *Manager) syncInstance(parent context.Context, inst *instance) error {
-	ctx, cancel := m.workContext(parent, 5*time.Second)
+	ctx, cancel := m.workContext(parent, 10*time.Second)
 	defer cancel()
-	return m.syncState(ctx, inst)
+	return m.syncState(ctx, inst, false)
 }
 
-func (m *Manager) syncState(ctx context.Context, inst *instance) error {
-	var err error
-	if q := m.cfg.Jobs; q != nil {
-		if inst.enabled {
-			err = q.ResumePausedByPlugin(ctx, inst.info.Name)
-		} else {
-			err = q.PausePlugin(ctx, inst.info.Name)
-		}
-		if err != nil {
-			err = fmt.Errorf("sync plugin jobs %s: %w", inst.info.Name, err)
-		}
+// Only unpublished candidates call migrate. The SQL adapter binds all
+// migration data, its marker, the queue and the metadata to one commit.
+func (m *Manager) migrate(ctx context.Context, inst *instance) error {
+	if !inst.enabled || inst.info.Store == nil || inst.info.Store.SchemaVersion <= 0 {
+		return nil
 	}
-	return errors.Join(err, m.persistMeta(ctx, inst))
+	st := m.platformStore()
+	if st == nil {
+		return ErrPluginNoStore
+	}
+	latest, err := st.PluginMigrationLatest(ctx, inst.info.Name)
+	if err != nil {
+		return err
+	}
+	to := inst.info.Store.SchemaVersion
+	if latest > to {
+		return fmt.Errorf("plugin schema version %d is newer than manifest %d", latest, to)
+	}
+	if latest == to {
+		return nil
+	}
+	if err := inst.rt.runMigrations(ctx, latest, to); err != nil {
+		return fmt.Errorf("plugin migration %d->%d: %w", latest, to, err)
+	}
+	return st.RecordPluginMigration(ctx, inst.info.Name, to)
+}
+
+func (m *Manager) syncState(ctx context.Context, inst *instance, enable bool) error {
+	m.mu.RLock()
+	candidate := m.instances[inst.info.Name] != inst
+	m.mu.RUnlock()
+	apply := func(ctx context.Context) error {
+		if candidate {
+			if err := m.migrate(ctx, inst); err != nil {
+				return err
+			}
+		}
+		if q := m.cfg.Jobs; q != nil {
+			var err error
+			if inst.enabled {
+				err = q.ResumePausedByPlugin(ctx, inst.info.Name)
+			} else {
+				err = q.PausePlugin(ctx, inst.info.Name)
+			}
+			if err != nil {
+				return fmt.Errorf("sync plugin jobs %s: %w", inst.info.Name, err)
+			}
+		}
+		if enable {
+			if err := m.setEnabledOption(ctx, inst.info.Name, true); err != nil {
+				return err
+			}
+		}
+		return m.persistMeta(ctx, inst)
+	}
+	if st := m.platformStore(); st != nil {
+		return st.WithPluginActivation(ctx, apply)
+	}
+	return apply(ctx)
 }
 
 // Changes to one plugin run in order. The registry lock must stay free
@@ -582,21 +638,35 @@ func (m *Manager) Enable(ctx context.Context, name string) error {
 	if err != nil {
 		return m.changeFailed(ctx, inst, "error", err)
 	}
-	next, prepErr := m.prepareInstance(ctx, name, info)
+	next, prepErr := m.prepareInstance(ctx, name, info, nil)
 	if prepErr != nil {
 		return m.changeFailed(ctx, inst, "error", prepErr)
 	}
 	if err := m.startInstance(ctx, next); err != nil {
 		return m.changeFailed(ctx, inst, "error", err)
 	}
-	if err := m.setEnabledOption(ctx, name, true); err != nil {
-		closeRuntimes(next.rt, next.jobRt)
-		return m.changeFailed(ctx, inst, "error", err)
+	if m.platformStore() != nil {
+		// The SQL option, queue, migration and metadata commit together.
+		work, cancel := m.workContext(ctx, 10*time.Second)
+		defer cancel()
+		if err := m.syncState(work, next, true); err != nil {
+			closeRuntimes(next.rt, next.jobRt)
+			return err
+		}
+	} else {
+		// State-only hosts have no atomic option/queue store. Keep a successful
+		// enable visible so a queue failure can be retried in place.
+		if next.info.Store != nil && next.info.Store.SchemaVersion > 0 {
+			closeRuntimes(next.rt, next.jobRt)
+			return m.changeFailed(ctx, inst, "error", ErrPluginNoStore)
+		}
+		if err := m.setEnabledOption(ctx, name, true); err != nil {
+			closeRuntimes(next.rt, next.jobRt)
+			return m.changeFailed(ctx, inst, "error", err)
+		}
+		err = m.syncInstance(ctx, next)
 	}
-	if err := m.replaceInstance(name, next); err != nil {
-		return err
-	}
-	err = m.syncInstance(ctx, next)
+	m.replaceInstance(name, next)
 	m.audit(ctx, "plugin_enable", map[string]any{"plugin": name, "version": info.Version, "permissions": info.Permissions})
 	return err
 }
@@ -618,10 +688,6 @@ func (m *Manager) disable(ctx context.Context, name string) error {
 	if !ok {
 		m.mu.RUnlock()
 		return ErrPluginNotFound
-	}
-	if !inst.enabled {
-		m.mu.RUnlock()
-		return m.syncInstance(ctx, inst)
 	}
 	m.mu.RUnlock()
 	if err := m.setEnabledOption(ctx, name, false); err != nil {
@@ -654,7 +720,7 @@ func (m *Manager) Reload(ctx context.Context, name string) error {
 	if err != nil {
 		return m.changeFailed(ctx, old, "degraded", err)
 	}
-	next, prepErr := m.prepareInstance(ctx, name, info)
+	next, prepErr := m.prepareInstance(ctx, name, info, nil)
 	if prepErr != nil {
 		return m.changeFailed(ctx, old, "degraded", prepErr)
 	}
@@ -663,11 +729,13 @@ func (m *Manager) Reload(ctx context.Context, name string) error {
 			return m.changeFailed(ctx, old, "degraded", err)
 		}
 	}
-	if err := m.replaceInstance(name, next); err != nil {
+	if err := m.syncInstance(ctx, next); err != nil {
+		closeRuntimes(next.rt, next.jobRt)
 		return err
 	}
+	m.replaceInstance(name, next)
 	m.audit(ctx, "plugin_reload", map[string]any{"plugin": name, "version": info.Version})
-	return m.syncInstance(ctx, next)
+	return nil
 }
 
 // Persist the instance still visible to dispatch, including its original
@@ -695,18 +763,27 @@ func closeRuntimes(rt, jobRt *runtime) {
 	}
 }
 
-func (m *Manager) replaceInstance(name string, next *instance) error {
+// Reserve capacity before any durable change. Once SQL commits, publication
+// under the per-plugin change lock cannot fail.
+func (m *Manager) reserveInstance(name string) (func(), error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.instances[name] != nil {
+		return func() {}, nil
+	}
+	if len(m.instances)+m.reserved >= maxPlugins {
+		return nil, ErrInstallBlocked
+	}
+	m.reserved++
+	return func() { m.mu.Lock(); m.reserved--; m.mu.Unlock() }, nil
+}
+
+func (m *Manager) replaceInstance(name string, next *instance) {
 	m.mu.Lock()
 	old := m.instances[name]
 	if old != nil {
 		next.installedAt = old.installedAt
 	} else {
-		// Concurrent installs of distinct plugins may both pass PlanInstall.
-		if len(m.instances) >= maxPlugins {
-			m.mu.Unlock()
-			closeRuntimes(next.rt, next.jobRt)
-			return ErrInstallBlocked
-		}
 		if next.installedAt.IsZero() {
 			next.installedAt = time.Now()
 		}
@@ -720,7 +797,6 @@ func (m *Manager) replaceInstance(name string, next *instance) error {
 	if old != nil {
 		closeRuntimes(old.rt, old.jobRt)
 	}
-	return nil
 }
 
 // Close stops the event worker and releases every VM.

@@ -17,6 +17,7 @@ type load[T any] struct {
 // Cache stores one snapshot. An invalidation detaches an in-flight read so
 // a save racing that read cannot repopulate the cache with old settings.
 type Cache[T any] struct {
+	Reads   *Reads // set before first use
 	mu      sync.Mutex
 	at      time.Time
 	value   T
@@ -41,9 +42,15 @@ func (c *Cache[T]) Get(ctx context.Context, ttl time.Duration, fetch func(contex
 	}
 	p := c.pending
 	if p == nil {
+		read, done, err := c.Reads.Start(ctx)
+		if err != nil {
+			c.mu.Unlock()
+			var zero T
+			return zero, err
+		}
 		p = &load[T]{done: make(chan struct{})}
 		c.pending = p
-		go c.fetch(ctx, p, fetch)
+		go func() { defer done(); c.fetch(read, p, fetch) }()
 	}
 	c.mu.Unlock()
 	select {
@@ -58,8 +65,6 @@ func (c *Cache[T]) Get(ctx context.Context, ttl time.Duration, fetch func(contex
 // Each caller owns its wait. The shared read keeps request values but has
 // its own deadline, even if the first caller disconnects.
 func (c *Cache[T]) fetch(ctx context.Context, p *load[T], fetch func(context.Context) (T, error)) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
 	defer func() {
 		panicked := recover() != nil
 		if panicked {

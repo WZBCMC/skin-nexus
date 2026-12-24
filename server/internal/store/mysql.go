@@ -22,6 +22,7 @@ import (
 	"skin-nexus/server/internal/auth"
 	"skin-nexus/server/internal/dbx"
 	"skin-nexus/server/internal/dialect"
+	"skin-nexus/server/internal/pagecache"
 	"skin-nexus/server/internal/siteurl"
 	"skin-nexus/server/internal/ygg"
 )
@@ -44,6 +45,7 @@ var ErrForbidden = errors.New("store: forbidden")
 
 type Mysql struct {
 	publicCards singleflight.Group
+	reads       pagecache.Reads
 	db          *dbx.DB
 	legacy      *auth.LegacyVerifier // nil = legacy logins rejected
 	now         func() time.Time
@@ -79,7 +81,12 @@ func Open(engine, dsn string, legacy *auth.LegacyVerifier) (*Mysql, error) {
 // CLI use it to pick the schema tree).
 func (m *Mysql) Engine() dialect.Engine { return m.db.Engine() }
 
-func (m *Mysql) Close() error { return m.db.Close() }
+func (m *Mysql) SharedReads() *pagecache.Reads { return &m.reads }
+
+func (m *Mysql) Close() error {
+	m.reads.Shutdown()
+	return m.db.Close()
+}
 
 func (m *Mysql) TextureURL(hash string) string { return siteurl.Texture(hash) }
 

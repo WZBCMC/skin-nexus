@@ -152,6 +152,7 @@ func (rt *runtime) storeCollection(call goja.FunctionCall) goja.Value {
 }
 
 func (rt *runtime) storeOnInstall(call goja.FunctionCall) goja.Value {
+	rt.requireRegistration()
 	if !rt.info.hasPermission(PermStoreDocs) {
 		rt.loadErr = errors.New("missing permission store:docs for onInstall")
 		return goja.Undefined()
@@ -166,6 +167,7 @@ func (rt *runtime) storeOnInstall(call goja.FunctionCall) goja.Value {
 }
 
 func (rt *runtime) storeOnUpgrade(call goja.FunctionCall) goja.Value {
+	rt.requireRegistration()
 	if !rt.info.hasPermission(PermStoreDocs) {
 		rt.loadErr = errors.New("missing permission store:docs for onUpgrade")
 		return goja.Undefined()
@@ -189,6 +191,12 @@ func (rt *runtime) runMigrations(ctx context.Context, from, to int) error {
 	fn := rt.installFn
 	if from > 0 {
 		fn = rt.upgradeFn
+	}
+	// All VM bridges (including handles captured by the entrypoint) use
+	// this service. No VM has been published yet.
+	if rt.store != nil {
+		rt.store.activation = ctx
+		defer func() { rt.store.activation = nil }()
 	}
 	payload := map[string]any{"from": from, "to": to}
 	_, err := rt.withContextTimeout(ctx, 5*time.Second, func() (goja.Value, error) {

@@ -28,6 +28,7 @@ type jobStepResult struct {
 }
 
 func (rt *runtime) regJob(call goja.FunctionCall) goja.Value {
+	rt.requireRegistration()
 	if !rt.info.hasPermission(PermScheduleJobs) {
 		rt.loadErr = errors.New("missing permission schedule:jobs")
 		return goja.Undefined()
@@ -237,14 +238,15 @@ func (rt *runtime) runJobStep(ctx context.Context, j *jobs.Job) (jobStepResult, 
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	val, err := rt.withContextTimeout(ctx, timeout, func() (goja.Value, error) {
+	res := jobStepResult{Progress: j.Progress}
+	_, err := rt.withContextTimeout(ctx, timeout, func() (goja.Value, error) {
 		// Identity/context are swapped under rt.mu so a second worker cannot
 		// clobber them while this step's VM is executing.
 		rt.jobID = j.ID
 		rt.jobUser = &SessionIdentity{ID: j.OwnerUID, Permission: 1}
 		rt.routeCtx = ctx
 		defer func() { rt.jobID = ""; rt.jobUser = nil; rt.routeCtx = nil }()
-		return reg.fn(goja.Undefined(), rt.vm.ToValue(map[string]any{
+		val, err := reg.fn(goja.Undefined(), rt.vm.ToValue(map[string]any{
 			"jobId": j.ID, "attempt": j.Attempts + 1, "payload": payload,
 			"cursor": cursor,
 			// A step begins only when the row was not being cancelled, so this
@@ -252,17 +254,20 @@ func (rt *runtime) runJobStep(ctx context.Context, j *jobs.Job) (jobStepResult, 
 			// skin.jobs.cancelRequested instead.
 			"cancelRequested": false,
 		}))
+		if err == nil && val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
+			out, _ := val.Export().(map[string]any)
+			res.decode(out)
+		}
+		return nil, err
 	})
 	if err != nil {
 		return jobStepResult{}, err
 	}
-	out := map[string]any{}
-	if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
-		if m, ok := val.Export().(map[string]any); ok {
-			out = m
-		}
-	}
-	res := jobStepResult{Progress: j.Progress}
+	return res, nil
+}
+
+// Marshal cursor and result under the same VM lock as the export.
+func (res *jobStepResult) decode(out map[string]any) {
 	if v, ok := out["done"].(bool); ok {
 		res.Done = v
 	}
@@ -297,5 +302,4 @@ func (rt *runtime) runJobStep(ctx context.Context, j *jobs.Job) (jobStepResult, 
 			res.Result = b
 		}
 	}
-	return res, nil
 }

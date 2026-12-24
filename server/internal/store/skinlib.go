@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"skin-nexus/server/internal/dbx"
 	"skin-nexus/server/internal/dialect"
@@ -141,7 +140,10 @@ func (m *Mysql) SkinlibList(ctx context.Context, opt SkinlibOpts) ([]SkinlibRow,
 			return nil, 0, err
 		}
 		ch := m.publicCards.DoChan(key, func() (any, error) {
-			read, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			read, cancel, err := m.reads.Start(ctx)
+			if err != nil {
+				return nil, err
+			}
 			defer cancel()
 			rows, total, err := m.skinlibPage(read, opt)
 			return page{rows, total}, err

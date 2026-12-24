@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"time"
@@ -11,18 +12,28 @@ import (
 func (m *Manager) jobWorker(name string) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	var nextSweep time.Time
 	for {
 		select {
 		case <-m.ctx.Done():
 			return
-		case <-ticker.C:
-			m.runOneJob(name + "-" + randomJobID())
+		case now := <-ticker.C:
+			if name == "worker-a" && !now.Before(nextSweep) {
+				nextSweep = now.Add(15 * time.Second)
+				if err := m.cfg.Jobs.RecoverExpiredLeases(m.ctx, now); err != nil && m.ctx.Err() == nil {
+					slog.Warn("plugin: recover jobs", "error", err)
+				}
+			}
+			// A new owner per claim prevents a delayed cleanup from matching
+			// a later lease held by the same worker or another process.
+			m.runOneJob(name + "-" + txID())
 		}
 	}
 }
 
 func (m *Manager) runOneJob(worker string) {
-	if m.cfg.Jobs == nil {
+	// Discovery can requeue jobs before main finishes wiring the account bridge.
+	if m.cfg.Jobs == nil || m.accountService() == nil {
 		return
 	}
 	// Stop taking leases on shutdown. Let an already claimed step record
@@ -41,15 +52,41 @@ func (m *Manager) runOneJob(worker string) {
 	// A claim can race Disable's UPDATE, or a finishing step can requeue
 	// after that UPDATE. Recheck after releasing any VM/step locks.
 	defer m.parkIfDisabled(j.Plugin)
+	// Finalization outlives forced JS interruption, with its own short
+	// deadline. Every transition checks both state and lease owner.
+	var stepErr error
+	var result jobStepResult
+	requeue := true
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer stop()
+		q := m.cfg.Jobs
+		var err error
+		switch {
+		case requeue:
+			err = q.Requeue(cleanup, j.ID, worker)
+		case stepErr != nil:
+			err = q.Fail(cleanup, j.ID, worker, stepErr, j.Attempts+1, j.MaxAttempts)
+		case result.Done:
+			err = q.Finish(cleanup, j.ID, worker, result.Result)
+		default:
+			_, err = q.SaveStep(cleanup, j.ID, worker, result.Cursor, result.Progress, result.Message, time.Duration(result.DelayMS)*time.Millisecond)
+		}
+		err = errors.Join(err, q.SettleCancellation(cleanup, j.ID, worker))
+		if err != nil {
+			slog.Warn("plugin: finalize job", "job", j.ID, "error", err)
+		}
+	}()
 	if j.Reclaims > 10 {
-		_ = m.cfg.Jobs.Fail(ctx, j.ID, worker, errors.New("job lease repeatedly lost"), j.MaxAttempts, j.MaxAttempts)
+		requeue = false
+		stepErr = errors.New("job lease repeatedly lost")
+		j.Attempts = j.MaxAttempts - 1
 		return
 	}
 	m.mu.RLock()
 	inst := m.instances[j.Plugin]
 	if inst == nil || !inst.enabled || inst.jobRt == nil {
 		m.mu.RUnlock()
-		_ = m.cfg.Jobs.Requeue(ctx, j.ID, worker)
 		return
 	}
 	// Two workers may claim two due jobs of the same plugin; the job VM is
@@ -60,41 +97,14 @@ func (m *Manager) runOneJob(worker string) {
 	case sem <- struct{}{}:
 		defer func() { <-sem }()
 	default:
-		_ = m.cfg.Jobs.Requeue(ctx, j.ID, worker)
 		return
 	}
-	// Cancel is checked between steps; a running step gets one more chance to
-	// persist its cursor before the next tick sees cancelling.
-	if state, err := m.cfg.Jobs.Get(ctx, j.ID); err == nil && state.State == "cancelling" {
-		_ = m.cfg.Jobs.MarkCancelled(ctx, j.ID, worker)
+	state, err := m.cfg.Jobs.Get(ctx, j.ID)
+	if err != nil || state.LeaseOwner != worker || state.State != "running" {
 		return
 	}
-	res, err := rt.runJobStep(ctx, j)
-	if err != nil {
-		// Cancel may have arrived mid-step. Fail is guarded by
-		// state='running', so without this the job would be stranded in
-		// 'cancelling' with no claim path.
-		if cur, gerr := m.cfg.Jobs.Get(ctx, j.ID); gerr == nil && cur.State == "cancelling" {
-			_ = m.cfg.Jobs.MarkCancelled(ctx, j.ID, worker)
-			return
-		}
-		_ = m.cfg.Jobs.Fail(ctx, j.ID, worker, err, j.Attempts+1, j.MaxAttempts)
-		return
-	}
-	if res.Done {
-		if err := m.cfg.Jobs.Finish(ctx, j.ID, worker, res.Result); err == nil {
-			if cur, getErr := m.cfg.Jobs.Get(ctx, j.ID); getErr == nil && cur.State == "cancelling" {
-				_ = m.cfg.Jobs.MarkCancelled(ctx, j.ID, worker)
-			}
-		}
-		return
-	}
-	ok, err := m.cfg.Jobs.SaveStep(ctx, j.ID, worker, res.Cursor, res.Progress, res.Message,
-		time.Duration(res.DelayMS)*time.Millisecond)
-	if err != nil || !ok {
-		// Lost lease or cancelled: do not overwrite a terminal state.
-		_ = m.cfg.Jobs.MarkCancelled(ctx, j.ID, worker)
-	}
+	result, stepErr = rt.runJobStep(ctx, j)
+	requeue = stepErr != nil && ctx.Err() != nil
 }
 
 func (m *Manager) parkIfDisabled(name string) {
@@ -120,14 +130,4 @@ func (m *Manager) parkIfDisabled(name string) {
 			slog.Warn("plugin: park jobs", "plugin", name, "error", err)
 		}
 	}
-}
-
-func randomJobID() string {
-	const chars = "0123456789abcdef"
-	b := make([]byte, 8)
-	now := time.Now().UnixNano()
-	for i := range b {
-		b[i] = chars[(now>>uint(i*4))&0xf]
-	}
-	return string(b)
 }

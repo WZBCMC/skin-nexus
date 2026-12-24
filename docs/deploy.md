@@ -473,7 +473,7 @@ hub 会主动回调本站 `api/union/member/*`，每次请求带三头签名，�
 | `SKIN_THEMES_DIR` | 可选 | `<data>/themes` | 主题包目录（市场安装与本地上传都落这里） |
 | `SKIN_PLUGINS_DIR` | 可选 | `<data>/plugins` | 插件包目录 |
 | `SKIN_SIGN_KEY` | 可选 | `<data>/sign-key.pem` | Yggdrasil 纹理签名私钥，**丢失 = 全网皮肤失效，务必纳入定期备份** |
-| `SKIN_PLUGIN_STATE_DIR` | 可选 | `<data>/plugins/.state` | 安装/回滚缓存，**需备份** |
+| `SKIN_PLUGIN_STATE_DIR` | 可选 | `<data>/plugins/.state` | 安装与回滚记录、目录摘要、未完成的切换日志，**需与插件目录和数据库一起备份** |
 | `SKIN_PLUGIN_SECRET_KEY` | 可选 | 无 → 自动生成 `<data>/plugin-secrets.key` | 插件配置密钥的主密钥（AES-256-GCM），**需一并备份** |
 | `SKIN_LEGACY_ENV` | 可选 | 无 | **从老站迁移且用户密码非 bcrypt/argon2 PHC 格式时必设**：指向挂载进容器的老站 `.env`（盐链来源），否则这些存量用户无法登录（见 [migration.md](migration.md)） |
 
@@ -501,6 +501,8 @@ hub 会主动回调本站 `api/union/member/*`，每次请求带三头签名，�
 >   （剩余 <60 天即重签推送），站长无需动手；细节见 [plugin-publishing.md](plugin-publishing.md) §7。
 
 **签名 ZIP 资源上限**
+
+托管安装的插件在启动和回滚时校验目录摘要。旧版托管安装缺少摘要记录，或目录与记录不一致时，插件会停止加载，也不能回滚到该副本。请从可信来源重新安装原包，保留数据库中的配置。手动放置且从未托管的开发目录不受影响。
 
 签名包在摘要与解压时都执行有界读取：最多 4096 个条目，单条目名称不超过 512 字节且必须是安全相对路径，单个非目录条目不超过 32 MiB，全部条目解压总量不超过 64 MiB，压缩比不超过 200；`bundle.json` 元数据读取上限为 1 MiB。摘要路径按实际解压字节复核单条目与总量，解压路径校验声明总量并限制每次实际读取；超限即拒绝，不会静默截断。市场下载的单个 ZIP 制品上限 32 MiB，与解压后的 64 MiB 总量是两个不同预算。完整格式见 [plugin-spec.md](plugin-spec.md) 与 [plugin-publishing.md](plugin-publishing.md)。
 

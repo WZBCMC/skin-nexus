@@ -54,7 +54,7 @@ type Engine struct {
 }
 
 func NewEngine(store OptionStore, def Defaults) *Engine {
-	return &Engine{store: store, def: def}
+	return &Engine{store: store, def: def, cache: pagecache.Cache[Settings]{Reads: pagecache.ReadsFor(store)}}
 }
 
 var optKeys = []string{

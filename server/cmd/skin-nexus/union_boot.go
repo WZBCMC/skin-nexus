@@ -362,11 +362,7 @@ func newUnionStack(ctx context.Context, st *store.Mysql, cfg *config.Config, ver
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 
-		if err := st.SaveUnionSigningKey(ctx, pemStr, version); err != nil {
-			return err
-		}
-		unionAPI.SetPrivateKeyVersion(version) // keep self-description in step
-		return nil
+		return st.SaveUnionSigningKey(ctx, pemStr, version)
 	}
 	// Restore the persisted hub key BEFORE serving: without it every restart
 	// signed with the LOCAL fallback key until the first 10-15min rotation
@@ -380,12 +376,7 @@ func newUnionStack(ctx context.Context, st *store.Mysql, cfg *config.Config, ver
 			slog.Info("union: hub signing key restored (version )", "kv_version", kvVersion)
 		}
 	}
-	// Self-description versions survive restarts (inbound.go caches start
-	// empty): key version from the signer state, server list version from the
-	// union_server_list_version option written by OnServerList above.
-	if v := usigner.PrivateKeyVersion(); v != "" {
-		unionAPI.SetPrivateKeyVersion(v)
-	}
+	// The member document reads the key version directly from the signer.
 	if v, ok, err := st.GetOption(ctx, "union_server_list_version"); err == nil && ok && v != "" {
 		unionAPI.SetServerListVersion(v)
 	}

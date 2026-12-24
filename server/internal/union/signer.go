@@ -51,6 +51,8 @@ type UnionSigner struct {
 	loops       sync.WaitGroup
 	stopped     bool
 	publishing  chan struct{} // keep installs and persistence ordered without blocking status readers
+	fetchID     atomic.Uint64 // hub version strings are opaque, order by request generation
+	accepted    uint64        // newest accepted fetch or manual publication, guarded by publishing
 	pendingPEM  string        // protected by publishing, only while persistence is outstanding
 	loopRunning bool
 	suspended   bool
@@ -249,6 +251,7 @@ func (s *UnionSigner) installKey(pemStr, version string) (*signingKey, error) {
 		return nil, err
 	}
 	sk := &signingKey{signer: signer, version: version}
+	s.accepted = s.fetchID.Add(1)
 	s.cur.Store(sk)
 	return sk, nil
 }
@@ -392,10 +395,30 @@ func (s *UnionSigner) rotateOnce(ctx context.Context) (bool, error) {
 	if s.out == nil {
 		return false, ErrNotConfigured
 	}
-	before := s.cur.Load()
-	doc, err := s.out.Privatekey(ctx)
+	update, err := s.fetchKey(ctx, s.out)
 	if err != nil {
 		return false, err
+	}
+	return s.publishFetched(ctx, update, true)
+}
+
+type fetchedKey struct {
+	*PrivateKeyDoc
+	generation uint64
+}
+
+// Inbound refreshes and polls share the same generation counter. Network
+// I/O stays outside the publication lock so a slow response cannot stall a
+// newer update or a manual key change.
+func (s *UnionSigner) fetchKey(ctx context.Context, out *Outbound) (fetchedKey, error) {
+	id := s.fetchID.Add(1)
+	doc, err := out.Privatekey(ctx)
+	return fetchedKey{doc, id}, err
+}
+
+func (s *UnionSigner) publishFetched(ctx context.Context, doc fetchedKey, automatic bool) (bool, error) {
+	if !s.Enabled() {
+		return false, ErrDisabled
 	}
 	key, err := parsePrivateKeyPEM(doc.PrivateKey)
 	if err != nil {
@@ -415,11 +438,22 @@ func (s *UnionSigner) rotateOnce(ctx context.Context) (bool, error) {
 	if !s.hubMode.Load() {
 		return false, ErrDisabled
 	}
-	// A key pushed while the hub was responding supersedes this poll.
-	if s.cur.Load() != before {
+	if doc.generation <= s.accepted {
 		return false, nil
 	}
+	if !automatic {
+		// Hub notifications, like SetKey, do not consume the polling budget.
+		s.accepted = doc.generation
+		s.cur.Store(&signingKey{signer: signer, version: doc.PrivateKeyVersion})
+		s.audit.call("union.signer.key.set", map[string]any{"version": doc.PrivateKeyVersion, "fingerprint": fp})
+		if err := s.persistKey(doc.PrivateKey, doc.PrivateKeyVersion); err != nil {
+			return true, err
+		}
+		s.audit.call("union.updateprivatekey.updated", map[string]any{"version": doc.PrivateKeyVersion, "fingerprint": fp})
+		return true, nil
+	}
 	if cur := s.cur.Load(); cur != nil && cur.signer.KeyFingerprint() == fp {
+		s.accepted = doc.generation
 		// The active generation, including its original version, is still
 		// authoritative. A retry is not a rotation and costs no change budget.
 		if s.pendingPEM != "" {
@@ -449,6 +483,7 @@ func (s *UnionSigner) rotateOnce(ctx context.Context) (bool, error) {
 	s.changes++
 	changes := s.changes
 	s.mu.Unlock()
+	s.accepted = doc.generation
 	s.cur.Store(&signingKey{signer: signer, version: doc.PrivateKeyVersion})
 	s.audit.call("union.signer.rotation.switched", map[string]any{
 		"version":     doc.PrivateKeyVersion,

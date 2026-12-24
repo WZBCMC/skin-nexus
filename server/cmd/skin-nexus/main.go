@@ -771,7 +771,7 @@ func main() {
 	// Dashboard storage card: sum of texture files on disk (the textures
 	// table has no size column; schema is frozen — walk the dir instead).
 	// Small file counts (hundreds); no cache needed, failures degrade to "—".
-	var diskUsage pagecache.Cache[int64]
+	diskUsage := pagecache.Cache[int64]{Reads: st.SharedReads()}
 	admin.StorageBytes = func(ctx context.Context) (int64, error) {
 		return diskUsage.Get(ctx, 15*time.Second, func(ctx context.Context) (int64, error) {
 			return textureDiskUsage(ctx, cfg.TexturesDir)
@@ -964,16 +964,8 @@ func main() {
 		root.Handle("/api/v1/oidc/", oidcProvider.DeviceAPIHandler())
 	}
 	if unionAPI != nil {
-		// 1 MiB body cap (MUA review P2): /api/union/* verified its signature
-		// over io.ReadAll — an unbounded body was a memory DoS surface.
-		// ustack.gate = hot union_enabled check (2026-10-24 拍板): routes stay
-		// mounted, switched off = whole subtree 404.
-		root.Handle("/api/union/", ustack.gate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Body != nil {
-				r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-			}
-			unionAPI.Handler().ServeHTTP(w, r)
-		})))
+		// Verifier owns the signed body limit, including large UUID batches.
+		root.Handle("/api/union/", ustack.gate(unionAPI.Handler()))
 		root.Handle("GET /api/union/member/oauth2/grant", ustack.gate(unionGrantHandler(unionGrant, unionOut, st)))
 	}
 	root.Handle("/api/v1/", backend.Handler())
@@ -1060,6 +1052,8 @@ func main() {
 	// catch-all below; private textures render only for their owner (noindex).
 	root.HandleFunc("GET /skinlib/{tid}", texturePageHandler(st, seoEng, appearEng, cfg.SiteName, cfg.BaseURL, pluginHost.TextureURL, pluginHost.SlotHTMLContext))
 	// Public landing page data (counts + featured library cards + login state).
+	var landingCache landingStatsCache
+	landingCache.cache.Reads = st.SharedReads()
 	landingFn := func(r *http.Request) landingData {
 		ctx := r.Context()
 		d := landingData{Lang: webi18n.ResolveLang(r), SiteName: cfg.SiteName, SiteURL: cfg.BaseURL}
@@ -1181,6 +1175,7 @@ func main() {
 		for _, queue := range []*jobs.Background{backend.MailTasks, backend.UnionTasks, indexNow.Tasks} {
 			shutdown.Go(func() { queue.Shutdown(grace) })
 		}
+		shutdown.Go(st.SharedReads().Shutdown)
 		shutdown.Go(ustack.wait)
 		shutdown.Go(func() { _ = pluginHost.Shutdown(grace) })
 		maintenance.Wait()

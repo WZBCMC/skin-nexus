@@ -120,7 +120,7 @@ Full feature list: [docs site](https://docs.skin.yimingzhanshen.cn/). Under the 
 | Integrate a launcher | [docs.skin.yimingzhanshen.cn/launcher-api](https://docs.skin.yimingzhanshen.cn/launcher-api) |
 | Browse the knowledge handbook | [docs.skin.yimingzhanshen.cn/handbook](https://docs.skin.yimingzhanshen.cn/handbook/) |
 
-**Status** · The backend update for v0.7.0 improves caching and concurrency, keeps sign-out and password resets reliable under load, and fixes plugin recovery, texture updates and Union key rotation ([change history](docs/CHANGELOG.md)).
+**Status** · The v0.7.0 backend update improves caching and concurrency, protects plugin upgrades and texture references, and restores large Union batches and reliable key rotation ([change history](docs/CHANGELOG.md)).
 
 ## Compatibility promise
 

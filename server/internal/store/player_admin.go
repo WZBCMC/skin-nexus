@@ -157,19 +157,33 @@ func (m *Mysql) AllProfileUUIDs(ctx context.Context) (map[string]string, error) 
 	return out, rows.Err()
 }
 
-// AdminSetPlayerOwner re-homes a character. The caller (adminapi) validates
-// that the target user exists; the caller also revokes the OLD owner's ygg
+// AdminSetPlayerOwner locks the new account before moving the player.
+// The caller (adminapi) also revokes the OLD owner's ygg
 // tokens (hygiene: their launcher profile selection pointed here).
 func (m *Mysql) AdminSetPlayerOwner(ctx context.Context, pid, uid int64) error {
-	var one int
-	if err := m.db.QueryRowContext(ctx, `SELECT id FROM players WHERE id = ?`, pid).Scan(&one); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
-		}
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	_, err := m.db.ExecContext(ctx,
-		`UPDATE players SET uid = ?, updated_at = ? WHERE id = ?`, uid, m.now(), pid)
+	defer tx.Rollback()
+	if err := lockUser(ctx, tx, uid); err != nil {
+		return err
+	}
+	if err := lockPlayer(ctx, tx, pid); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE players SET uid = ?, updated_at = ? WHERE id = ?`, uid, m.now(), pid); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func lockPlayer(ctx context.Context, tx *dbx.Tx, pid int64) error {
+	var one int
+	err := tx.QueryRowContext(ctx, "SELECT 1 FROM players WHERE id=?"+tx.Engine().LockSQL(), pid).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
 	return err
 }
 
@@ -180,7 +194,15 @@ func (m *Mysql) AdminSetPlayerOwner(ctx context.Context, pid, uid int64) error {
 // and the client falls back to profile selection. Returns the (uuid, name)
 // pair captured BEFORE deletion for the best-effort union hub announcement.
 func (m *Mysql) AdminDeletePlayer(ctx context.Context, pid int64) (uuid, name string, err error) {
-	if err = m.db.QueryRowContext(ctx,
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", "", err
+	}
+	defer tx.Rollback()
+	if err := lockPlayer(ctx, tx, pid); err != nil {
+		return "", "", err
+	}
+	if err = tx.QueryRowContext(ctx,
 		`SELECT COALESCE(u.uuid,''), p.name FROM players p
 		 LEFT JOIN uuid_map u ON u.player_id = p.id WHERE p.id = ?`, pid).
 		Scan(&uuid, &name); err != nil {
@@ -189,11 +211,6 @@ func (m *Mysql) AdminDeletePlayer(ctx context.Context, pid int64) (uuid, name st
 		}
 		return "", "", err
 	}
-	tx, err := m.db.BeginTx(ctx, nil)
-	if err != nil {
-		return "", "", err
-	}
-	defer tx.Rollback()
 	stmts := []string{
 		`DELETE FROM uuid_map WHERE player_id = ?`,
 		`UPDATE ygg_tokens SET selected_pid = NULL WHERE selected_pid = ?`,

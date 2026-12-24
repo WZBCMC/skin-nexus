@@ -85,7 +85,7 @@ type Engine struct {
 }
 
 func NewEngine(opts OptionStore, themes *theme.Registry) *Engine {
-	return &Engine{opts: opts, themes: themes}
+	return &Engine{opts: opts, themes: themes, cache: pagecache.Cache[Settings]{Reads: pagecache.ReadsFor(opts)}}
 }
 
 // Settings returns the current appearance config (60s cache).

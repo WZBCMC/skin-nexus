@@ -89,8 +89,8 @@ type runtime struct {
 
 	// loadErr captures registration-time failures (bad permission, bad route)
 	// so RunString can surface them as a load failure.
-	loadErr      error
-	guardsSealed bool
+	loadErr error
+	sealed  bool
 
 	defaults    timeouts
 	logSink     func(string)
@@ -150,9 +150,9 @@ func newRuntime(ctx context.Context, info Info, t timeouts, logSink func(string)
 		close(interrupted)
 	})
 	rt.routeCtx = loadCtx
-	_, err = rt.vm.RunString(string(src))
+	_, err = safeVMCall(func() (goja.Value, error) { return rt.vm.RunString(string(src)) })
 	rt.routeCtx = nil
-	rt.guardsSealed = true
+	rt.sealed = true
 	// A fired callback must finish before the VM can be published or closed.
 	if !stop() {
 		<-interrupted
@@ -372,6 +372,7 @@ func (rt *runtime) defaultTimeout(kind int) time.Duration {
 // regHook returns the JS-facing registration function for one hook kind.
 func (rt *runtime) regHook(kind int) func(goja.FunctionCall) goja.Value {
 	return func(call goja.FunctionCall) goja.Value {
+		rt.requireRegistration()
 		cb, ok := goja.AssertFunction(call.Argument(0))
 		if !ok {
 			rt.loadErr = errors.New("hook callback must be a function")
@@ -422,9 +423,40 @@ func optTimeoutMS(vm *goja.Runtime, v goja.Value) int {
 	return int(tv.ToInteger())
 }
 
-// withTimeout runs a VM closure under an interrupt deadline.
-func (rt *runtime) withTimeout(d time.Duration, run func() (goja.Value, error)) (goja.Value, error) {
-	return rt.withContextTimeout(context.Background(), d, run)
+// Goja can panic during conversion (for example, an enumerable getter).
+// Even formatting a thrown JS value can invoke its toString. Convert both
+// exceptions and results while the VM is locked and still interruptible.
+func safeVMCall(run func() (goja.Value, error)) (v goja.Value, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			v = nil
+			if interrupted, ok := p.(*goja.InterruptedError); ok && errors.Is(interrupted, errTimeout) {
+				err = errTimeout
+			} else {
+				err = fmt.Errorf("plugin: JavaScript exception (%T)", p)
+			}
+		}
+	}()
+	v, err = run()
+	if err != nil {
+		if errors.Is(err, errTimeout) {
+			return nil, errTimeout
+		}
+		return nil, errors.New(err.Error())
+	}
+	return v, nil
+}
+
+func (rt *runtime) filter(ctx context.Context, d time.Duration, run func() (goja.Value, error)) (any, error) {
+	var out any
+	_, err := rt.withContextTimeout(ctx, d, func() (goja.Value, error) {
+		v, err := run()
+		if err == nil && v != nil && !goja.IsUndefined(v) && !goja.IsNull(v) {
+			out = v.Export()
+		}
+		return nil, err
+	})
+	return out, err
 }
 
 func (rt *runtime) withContextTimeout(ctx context.Context, d time.Duration, run func() (goja.Value, error)) (goja.Value, error) {
@@ -457,7 +489,7 @@ func (rt *runtime) withContextTimeout(ctx context.Context, d time.Duration, run 
 		timer.Stop()
 		vm.ClearInterrupt()
 	}()
-	v, err := run()
+	v, err := safeVMCall(run)
 	if err != nil {
 		rt.errors++
 		if errors.Is(err, errTimeout) {
@@ -472,7 +504,7 @@ func (rt *runtime) record(err error) {
 	if len(msg) > 512 {
 		msg = msg[:512]
 	}
-	// withTimeout has returned. Publish both fields as one List snapshot
+	// withContextTimeout has returned. Publish both fields as one List snapshot
 	// and release the VM lock before calling the host logger.
 	rt.mu.Lock()
 	rt.lastErr = msg
@@ -494,7 +526,7 @@ func appendBounded(s []string, v string) []string {
 // wrapProfile converts a JS filter into the contract's profile-filter shape.
 func (rt *runtime) wrapProfile(cb goja.Callable, d time.Duration) profileHookFn {
 	return func(ctx context.Context, p *UserProfileFilter) error {
-		val, err := rt.withTimeout(d, func() (goja.Value, error) {
+		val, err := rt.filter(ctx, d, func() (goja.Value, error) {
 			return cb(goja.Undefined(), rt.vm.ToValue(map[string]interface{}{
 				"playerId":   p.PlayerID,
 				"playerName": p.PlayerName,
@@ -505,15 +537,14 @@ func (rt *runtime) wrapProfile(cb goja.Callable, d time.Duration) profileHookFn 
 				},
 			}))
 		})
-		_ = ctx
 		if err != nil {
 			rt.record(err)
 			return nil // fail-open
 		}
-		if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
+		if val == nil {
 			return nil
 		}
-		obj, ok := val.Export().(map[string]interface{})
+		obj, ok := val.(map[string]interface{})
 		if !ok {
 			return nil
 		}
@@ -542,20 +573,19 @@ func (rt *runtime) wrapProfile(cb goja.Callable, d time.Duration) profileHookFn 
 // wrapTexture converts a JS URL filter into the contract's texture-filter shape.
 func (rt *runtime) wrapTexture(cb goja.Callable, d time.Duration) textureHookFn {
 	return func(ctx context.Context, t *TextureURLFilter) error {
-		val, err := rt.withTimeout(d, func() (goja.Value, error) {
+		val, err := rt.filter(ctx, d, func() (goja.Value, error) {
 			return cb(goja.Undefined(), rt.vm.ToValue(map[string]interface{}{
 				"hash": t.Hash, "url": t.URL, "type": t.Type,
 			}))
 		})
-		_ = ctx
 		if err != nil {
 			rt.record(err)
 			return nil
 		}
-		if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
+		if val == nil {
 			return nil
 		}
-		if s, isStr := val.Export().(string); isStr && s != "" {
+		if s, isStr := val.(string); isStr && s != "" {
 			t.URL = s
 		}
 		return nil
@@ -564,12 +594,11 @@ func (rt *runtime) wrapTexture(cb goja.Callable, d time.Duration) textureHookFn 
 
 func (rt *runtime) wrapUpload(cb goja.Callable, d time.Duration) uploadHookFn {
 	return func(ctx context.Context, e TextureUploadedEvent) error {
-		_, err := rt.withTimeout(d, func() (goja.Value, error) {
+		_, err := rt.withContextTimeout(ctx, d, func() (goja.Value, error) {
 			return cb(goja.Undefined(), rt.vm.ToValue(map[string]interface{}{
 				"userId": e.UserID, "playerId": e.PlayerID, "hash": e.Hash, "type": e.Type,
 			}))
 		})
-		_ = ctx
 		if err != nil {
 			rt.record(err)
 		}
@@ -579,12 +608,11 @@ func (rt *runtime) wrapUpload(cb goja.Callable, d time.Duration) uploadHookFn {
 
 func (rt *runtime) wrapLifecycle(cb goja.Callable, d time.Duration) lifecycleHookFn {
 	return func(ctx context.Context, e UserLifecycleEvent) error {
-		_, err := rt.withTimeout(d, func() (goja.Value, error) {
+		_, err := rt.withContextTimeout(ctx, d, func() (goja.Value, error) {
 			return cb(goja.Undefined(), rt.vm.ToValue(map[string]interface{}{
 				"kind": e.Kind, "userId": e.UserID,
 			}))
 		})
-		_ = ctx
 		if err != nil {
 			rt.record(err)
 		}
@@ -594,12 +622,11 @@ func (rt *runtime) wrapLifecycle(cb goja.Callable, d time.Duration) lifecycleHoo
 
 func (rt *runtime) wrapAuth(cb goja.Callable, d time.Duration) authHookFn {
 	return func(ctx context.Context, e AuthPhaseEvent) error {
-		_, err := rt.withTimeout(d, func() (goja.Value, error) {
+		_, err := rt.withContextTimeout(ctx, d, func() (goja.Value, error) {
 			return cb(goja.Undefined(), rt.vm.ToValue(map[string]interface{}{
 				"phase": e.Phase, "uuid": e.UUID, "player": e.Player,
 			}))
 		})
-		_ = ctx
 		if err != nil {
 			rt.record(err)
 		}
@@ -611,20 +638,19 @@ func (rt *runtime) wrapAuth(cb goja.Callable, d time.Duration) authHookFn {
 // non-empty string return counts; everything else leaves the PNG path intact.
 func (rt *runtime) wrapAvatar(cb goja.Callable, d time.Duration) avatarHookFn {
 	return func(ctx context.Context, a *AvatarFilter) error {
-		val, err := rt.withTimeout(d, func() (goja.Value, error) {
+		val, err := rt.filter(ctx, d, func() (goja.Value, error) {
 			return cb(goja.Undefined(), rt.vm.ToValue(map[string]interface{}{
 				"hash": a.Hash, "size": a.Size, "threeD": a.ThreeD,
 			}))
 		})
-		_ = ctx
 		if err != nil {
 			rt.record(err)
 			return nil
 		}
-		if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
+		if val == nil {
 			return nil
 		}
-		if s, ok := val.Export().(string); ok {
+		if s, ok := val.(string); ok {
 			a.URL = s
 		}
 		return nil
@@ -633,6 +659,7 @@ func (rt *runtime) wrapAvatar(cb goja.Callable, d time.Duration) avatarHookFn {
 
 // regRoute validates and stores a plugin-contributed route.
 func (rt *runtime) regRoute(call goja.FunctionCall) goja.Value {
+	rt.requireRegistration()
 	method := strings.ToUpper(strings.TrimSpace(call.Argument(0).String()))
 	rawPath := call.Argument(1).String()
 	cb, ok := goja.AssertFunction(call.Argument(2))

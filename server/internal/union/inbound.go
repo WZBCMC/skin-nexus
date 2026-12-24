@@ -49,7 +49,6 @@ type API struct {
 	now    func() time.Time // injectable clock for tests
 
 	serverListVersion atomic.Value // string (cached option union_server_list_version)
-	privateKeyVersion atomic.Value // string (cached option union_private_key_version)
 }
 
 // NewAPI assembles the inbound surface. out/signer/grant may be nil; the
@@ -71,7 +70,6 @@ func NewAPI(cfg Config, out *Outbound, signer *UnionSigner, grant *Grantor, hook
 		now:    time.Now,
 	}
 	a.serverListVersion.Store("")
-	a.privateKeyVersion.Store("")
 	return a, nil
 }
 
@@ -82,12 +80,12 @@ func (a *API) Enabled() bool { return a != nil && a.cfg.Enabled }
 // hub-facing routes with the same policy.
 func (a *API) Verifier() *Verifier { return a.verify }
 
-// SetServerListVersion / SetPrivateKeyVersion seed the versions reported by
-// the self-description after a restart (they are persisted in options).
-func (a *API) SetServerListVersion(v string)   { a.serverListVersion.Store(v) }
-func (a *API) SetPrivateKeyVersion(v string)   { a.privateKeyVersion.Store(v) }
-func (a *API) ServerListVersion() string       { s, _ := a.serverListVersion.Load().(string); return s }
-func (a *API) PrivateKeyVersionString() string { s, _ := a.privateKeyVersion.Load().(string); return s }
+// SetServerListVersion seeds the server list version after restart.
+func (a *API) SetServerListVersion(v string) { a.serverListVersion.Store(v) }
+func (a *API) ServerListVersion() string     { s, _ := a.serverListVersion.Load().(string); return s }
+
+// The signer owns the only published key/version pair, including restores.
+func (a *API) PrivateKeyVersionString() string { return a.signer.PrivateKeyVersion() }
 
 // Handler returns the full route table with the frozen absolute paths (same
 // assembly style as internal/ygg). Disabled => 404 everywhere (the caller is
@@ -159,22 +157,17 @@ func (a *API) handleUpdatePrivateKey(w http.ResponseWriter, r *http.Request) {
 		a.internalError(w, "private key pull not configured")
 		return
 	}
-	doc, err := a.out.Privatekey(r.Context())
+	doc, err := a.signer.fetchKey(r.Context(), a.out)
 	if err != nil {
 		a.upstreamError(w, err)
 		return
 	}
-	if err := a.signer.SetKey(doc.PrivateKey, doc.PrivateKeyVersion); err != nil {
+	if _, err := a.signer.publishFetched(r.Context(), doc, false); err != nil {
 		a.audit.call("union.updateprivatekey.rejected", map[string]any{"error": err.Error()})
 		slog.Warn("union: hub private key rejected", "error_type", fmt.Sprintf("%T", err))
 		writeError(w, http.StatusInternalServerError, codeIllegalArg, "hub private key rejected")
 		return
 	}
-	a.privateKeyVersion.Store(doc.PrivateKeyVersion)
-	a.audit.call("union.updateprivatekey.updated", map[string]any{
-		"version":     doc.PrivateKeyVersion,
-		"fingerprint": a.signer.KeyFingerprint(),
-	})
 	w.WriteHeader(http.StatusOK) // legacy: empty 200
 }
 

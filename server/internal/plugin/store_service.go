@@ -22,12 +22,13 @@ const (
 // table name, or host-model access: only the plugin's declared collections and
 // its KV namespace are addressable.
 type storeService struct {
-	st       PlatformStore
-	plugin   string
-	spec     *StoreSpec
-	allowKV  bool
-	allowDoc bool
-	maxKeys  int
+	st         PlatformStore
+	activation context.Context // only while running a migration before publication
+	plugin     string
+	spec       *StoreSpec
+	allowKV    bool
+	allowDoc   bool
+	maxKeys    int
 }
 
 func newStoreService(st PlatformStore, pluginName string, spec *StoreSpec, allowKV, allowDoc bool) *storeService {
@@ -42,7 +43,11 @@ func newStoreService(st PlatformStore, pluginName string, spec *StoreSpec, allow
 }
 
 func (s *storeService) ctx() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), maxStoreTimeout)
+	parent := s.activation
+	if parent == nil {
+		parent = context.Background()
+	}
+	return context.WithTimeout(parent, maxStoreTimeout)
 }
 
 func (s *storeService) canKV() bool {

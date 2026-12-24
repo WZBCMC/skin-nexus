@@ -147,6 +147,22 @@ func (s *Store) List(ctx context.Context, plugin, state string, page, perPage in
 	return out, total, rows.Err()
 }
 
+// RecoverExpiredLeases settles cancellations abandoned by a dead worker.
+// Running leases remain reclaimable by Claim, which counts each reclaim.
+func (s *Store) RecoverExpiredLeases(ctx context.Context, now time.Time) error {
+	now = now.UTC()
+	res, err := s.db.ExecContext(ctx, `UPDATE host_jobs SET state='cancelled', lease_owner='', lease_until=NULL,
+ finished_at=?, updated_at=? WHERE state='cancelling' AND (lease_until IS NULL OR lease_until<=?)`, now, now, now)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	for range n {
+		metrics.Jobs.Inc("cancelled")
+	}
+	return nil
+}
+
 // Claim leases one queued job, or reclaims a running job whose lease expired.
 func (s *Store) Claim(ctx context.Context, worker string, now time.Time, lease time.Duration) (*Job, error) {
 	now = now.UTC()
@@ -250,6 +266,20 @@ func (s *Store) MarkCancelled(ctx context.Context, id, worker string) error {
 	return nil
 }
 
+// SettleCancellation closes the race between an operator request and a
+// worker's guarded Finish, Fail, Requeue or SaveStep. An old lease owner
+// cannot affect a resumed or reclaimed job.
+func (s *Store) SettleCancellation(ctx context.Context, id, worker string) error {
+	now := time.Now().UTC()
+	res, err := s.db.ExecContext(ctx, `UPDATE host_jobs SET state='cancelled', lease_owner='', lease_until=NULL,
+ finished_at=?, updated_at=? WHERE id=? AND state='cancelling' AND lease_owner=?`, now, now, id, worker)
+	if err != nil {
+		return err
+	}
+	recordTransition(res, "cancelled")
+	return nil
+}
+
 // recordTransition counts a terminal state change only when the UPDATE
 // actually moved a row: a WHERE clause that matched nothing changed nothing,
 // and a counter that says otherwise draws a completion rate that never
@@ -280,7 +310,7 @@ func (s *Store) Fail(ctx context.Context, id, worker string, cause error, attemp
 	}
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE host_jobs SET state='failed', attempts=?, last_error=?, lease_owner='', lease_until=NULL,
-		 finished_at=?, updated_at=? WHERE id=? AND lease_owner=?`,
+		 finished_at=?, updated_at=? WHERE id=? AND state='running' AND lease_owner=?`,
 		attempts, msg, now, now, id, worker)
 	if err != nil {
 		return err
@@ -317,7 +347,7 @@ func (s *Store) Resume(ctx context.Context, id string) error {
 
 func (s *Store) PausePlugin(ctx context.Context, plugin string) error {
 	now := time.Now().UTC()
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.db.Statements(ctx).ExecContext(ctx,
 		`UPDATE host_jobs SET state='paused', updated_at=? WHERE plugin=? AND state='queued'`, now, plugin)
 	return err
 }
@@ -327,7 +357,7 @@ func (s *Store) PausePlugin(ctx context.Context, plugin string) error {
 func (s *Store) ResumePausedByPlugin(ctx context.Context, plugin string) error {
 	now := time.Now().UTC()
 	runAfter := now.Truncate(time.Millisecond)
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.db.Statements(ctx).ExecContext(ctx,
 		`UPDATE host_jobs SET state='queued', run_after=?, updated_at=?
 		 WHERE plugin=? AND state='paused'`, runAfter, now, plugin)
 	return err

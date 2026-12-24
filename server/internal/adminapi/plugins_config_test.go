@@ -188,3 +188,7 @@ func (m *adminMemStore) PluginMigrationLatest(_ context.Context, p string) (int,
 	return 0, nil
 }
 func (m *adminMemStore) RecordPluginMigration(_ context.Context, p string, v int) error { return nil }
+
+func (m *adminMemStore) WithPluginActivation(ctx context.Context, fn func(context.Context) error) error {
+	return fn(ctx)
+}

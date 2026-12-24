@@ -193,7 +193,10 @@ func (v *Verifier) Verify(rawBody []byte, signature, timestamp, nonce string) er
 	return err
 }
 
-func (v *Verifier) verify(rawBody []byte, signature, timestamp, nonce string) error {
+// preflight rejects missing headers, replays and stale messages without
+// buffering a batch or looking up the hub key. Verify repeats it after I/O
+// so that slow reads do not extend the timestamp or replay window.
+func (v *Verifier) preflight(signature, timestamp, nonce string) error {
 	if !v.Enabled() {
 		return ErrDisabled
 	}
@@ -213,6 +216,13 @@ func (v *Verifier) verify(rawBody []byte, signature, timestamp, nonce string) er
 	at := time.Unix(ts, 0)
 	if at.Before(now.Add(-VerifyPastSkew)) || at.After(now.Add(VerifyFutureSkew)) {
 		return fmt.Errorf("%w: %w [%s,%s]", errVerify, errVerifyTimeSkew, -VerifyPastSkew, VerifyFutureSkew)
+	}
+	return nil
+}
+
+func (v *Verifier) verify(rawBody []byte, signature, timestamp, nonce string) error {
+	if err := v.preflight(signature, timestamp, nonce); err != nil {
+		return err
 	}
 	// openssl_verify(body+timestamp+nonce, base64_decode(sig), pub, SHA256)
 	sig, err := base64.StdEncoding.DecodeString(signature)
@@ -238,6 +248,9 @@ func (v *Verifier) verify(rawBody []byte, signature, timestamp, nonce string) er
 	return nil
 }
 
+// Real remapped_uuid batches can exceed 1 MiB. Cap even chunked requests.
+const maxSignedBody = 16 << 20
+
 // Middleware wraps next with full request authentication. On any failure it
 // answers 403 with the legacy error body and reports through AuditFunc.
 // When disabled it is a 404 handler: nothing leaks even if mounted by mistake.
@@ -246,18 +259,32 @@ func (v *Verifier) Middleware(next http.Handler) http.Handler {
 		return http.NotFoundHandler()
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+		signature := r.Header.Get(HeaderMessageSignature)
+		timestamp := r.Header.Get(HeaderMessageTimestamp)
+		nonce := r.Header.Get(HeaderMessageNonce)
+		if err := v.preflight(signature, timestamp, nonce); err != nil {
+			if !errors.Is(err, ErrDisabled) {
+				metrics.SignatureFailures.Inc(verifyReason(err))
+			}
+			v.fail(w, r, verifyReason(err), nonce)
+			return
+		}
+		if _, err := base64.StdEncoding.DecodeString(signature); err != nil {
+			reason := verifyReason(errVerifySignature)
+			metrics.SignatureFailures.Inc(reason)
+			v.fail(w, r, reason, nonce)
+			return
+		}
+		if r.ContentLength > maxSignedBody {
+			v.fail(w, r, "body_unreadable", "")
+			return
+		}
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSignedBody))
 		if err != nil {
 			v.fail(w, r, "body_unreadable", "")
 			return
 		}
-		// Restore the raw body for the wrapped handler.
 		r.Body = io.NopCloser(bytes.NewReader(raw))
-
-		signature := r.Header.Get(HeaderMessageSignature)
-		timestamp := r.Header.Get(HeaderMessageTimestamp)
-		nonce := r.Header.Get(HeaderMessageNonce)
-
 		if err := v.Verify(raw, signature, timestamp, nonce); err != nil {
 			v.fail(w, r, verifyReason(err), nonce)
 			return

@@ -157,6 +157,11 @@ JWT access token 实测形状：`aud="2"（shared_client_id）、sub=uid、scope
 
 </details>
 
+### 3.2 Union 签名入站请求
+
+入站请求体最多 16 MiB，以容纳超过 1 MiB 的 `remapped_uuid` 批次（已覆盖 16,000 对 UUID）。
+验签仍按原始请求体、时间戳、nonce 的顺序拼接。推送和定时轮换共用同一密钥版本，过期的拉取结果不会覆盖新版本。
+
 ## 4. 取舍与偏差（blessing 1:1 口径）
 
 兼容主干——Yggdrasil 全量、OIDC/yggc、CustomSkinAPI、USM、邀请码、衣柜、改密与吊销、

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"strconv"
+
+	"skin-nexus/server/internal/dbx"
 )
 
 // Admin user management (P1 管理面余项, 2026-10-23).
@@ -29,28 +31,51 @@ func (m *Mysql) AdminSetPassword(ctx context.Context, uid int64, hash string) er
 }
 
 // DeleteUser removes a user and every credential/session row that would let
-// the account keep working, in one transaction:
+// the account keep working, in one transaction.
 //
-//	web_sessions / ygg_tokens / oidc refresh+access / user_closet /
-//	uuid_map of their players / players / the users row last.
+// Lock the user first, then players before their uuid_map, credentials
+// and closet entries. The user row is removed last.
 //
 // textures.uid (uploaded library files) and audit_log.actor_uid are
 // deliberately KEPT — shared-library + audit-history semantics (legacy had
 // no cascades either; orphan visibility beats silent data loss).
 // ygg_join_sessions has no uid column (120s TTL, unusable once tokens die).
 func (m *Mysql) DeleteUser(ctx context.Context, uid int64) error {
-	var one int
-	if err := m.db.QueryRowContext(ctx, `SELECT id FROM users WHERE id = ?`, uid).Scan(&one); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
-		}
-		return err
-	}
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := deleteUserTx(ctx, tx, uid); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func deleteUserTx(ctx context.Context, tx *dbx.Tx, uid int64) error {
+	if err := lockUser(ctx, tx, uid); err != nil {
+		return err
+	}
+	if err := visitReferences(ctx, tx, "SELECT id FROM players WHERE uid=?", func(pid int64) error {
+		var one int
+		err := tx.QueryRowContext(ctx, "SELECT 1 FROM players WHERE id=? AND uid=?"+tx.Engine().LockSQL(), pid, uid).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM uuid_map WHERE player_id=?", pid); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "DELETE FROM players WHERE id=?", pid)
+		return err
+	}, uid); err != nil {
+		return err
+	}
+	if err := clearClosetRefs(ctx, tx, "user_uid", uid); err != nil {
+		return err
+	}
 	stmts := []struct {
 		q    string
 		args []any
@@ -66,9 +91,6 @@ func (m *Mysql) DeleteUser(ctx context.Context, uid int64) error {
 		// engine-specific CAST(int AS CHAR) is needed (PostgreSQL/SQLite reject
 		// that spelling and compare text to an integer otherwise).
 		{`DELETE FROM oidc_auth_requests WHERE subject = ?`, []any{strconv.FormatInt(uid, 10)}},
-		{`DELETE FROM user_closet WHERE user_uid = ?`, []any{uid}},
-		{`DELETE FROM uuid_map WHERE player_id IN (SELECT id FROM players WHERE uid = ?)`, []any{uid}},
-		{`DELETE FROM players WHERE uid = ?`, []any{uid}},
 		{`DELETE FROM users WHERE id = ?`, []any{uid}},
 	}
 	for _, s := range stmts {
@@ -76,5 +98,5 @@ func (m *Mysql) DeleteUser(ctx context.Context, uid int64) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }

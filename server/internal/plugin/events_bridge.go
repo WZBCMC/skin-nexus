@@ -61,6 +61,7 @@ func payloadMap(p EventPayload) map[string]any {
 }
 
 func (rt *runtime) onEvent(call goja.FunctionCall) goja.Value {
+	rt.requireRegistration()
 	if !rt.info.hasPermission(PermEventsSubscribe) {
 		rt.loadErr = errors.New("missing permission events:subscribe")
 		return goja.Undefined()
@@ -86,11 +87,7 @@ func (rt *runtime) onEvent(call goja.FunctionCall) goja.Value {
 }
 
 func (rt *runtime) onGuard(call goja.FunctionCall) goja.Value {
-	// Dispatch reads the published set without the VM mutex. In particular
-	// a route cannot install a new callback into its own live request VM.
-	if rt.guardsSealed {
-		rt.throw(errors.New("guard registration requires the plugin entrypoint"))
-	}
+	rt.requireRegistration()
 	if !rt.info.hasPermission(PermAuthGuards) {
 		rt.loadErr = errors.New("missing permission auth:guards")
 		return goja.Undefined()

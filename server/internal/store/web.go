@@ -861,6 +861,9 @@ func (m *Mysql) CreatePlayer(ctx context.Context, uid int64, name string) (int64
 	}
 	defer tx.Rollback()
 
+	if err := lockUser(ctx, tx, uid); err != nil {
+		return 0, "", err
+	}
 	pid, err := tx.InsertReturningID(ctx, `INSERT INTO players (uid, name) VALUES (?,?)`, uid, name)
 	if err != nil {
 		return 0, "", wrapPlayerCollision(err)
@@ -909,6 +912,38 @@ func (m *Mysql) SetPlayerSlotFromCloset(ctx context.Context, pid, owner int64, k
 }
 
 func (m *Mysql) setPlayerSlot(ctx context.Context, pid, owner int64, kind string, tid int64, requireCloset bool) error {
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := m.setSlotTx(ctx, tx, pid, owner, kind, tid, requireCloset); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Writers acquire textures (ascending id), then users, players and finally
+// closet rows. A clear skips the texture lock because it adds no reference.
+// SQLite serializes the same transactions with BEGIN IMMEDIATE.
+func lockUser(ctx context.Context, tx *dbx.Tx, uid int64) error {
+	var one int
+	err := tx.QueryRowContext(ctx, "SELECT 1 FROM users WHERE id=?"+tx.Engine().LockSQL(), uid).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func lockTexture(ctx context.Context, tx *dbx.Tx, tid int64) (uid int64, public bool, kind string, err error) {
+	err = tx.QueryRowContext(ctx, "SELECT uid, public, type FROM textures WHERE id=?"+tx.Engine().LockSQL(), tid).Scan(&uid, &public, &kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return
+}
+
+func (m *Mysql) setSlotTx(ctx context.Context, tx *dbx.Tx, pid, owner int64, kind string, tid int64, requireCloset bool) error {
 	var col string
 	switch kind {
 	case "skin":
@@ -918,20 +953,14 @@ func (m *Mysql) setPlayerSlot(ctx context.Context, pid, owner int64, kind string
 	default:
 		return errors.New("store: invalid texture slot")
 	}
-	tx, err := m.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	// DeleteTexture takes this same row first. Its forced unbind touches
-	// players before the closet. SQLite uses BEGIN IMMEDIATE instead.
 	lock := tx.Engine().LockSQL()
 	var uploader int64
 	var public bool
 	var typ string
+	var err error
 	if tid != 0 {
-		err := tx.QueryRowContext(ctx, "SELECT uid, public, type FROM textures WHERE id=?"+lock, tid).Scan(&uploader, &public, &typ)
-		if errors.Is(err, sql.ErrNoRows) {
+		uploader, public, typ, err = lockTexture(ctx, tx, tid)
+		if errors.Is(err, ErrNotFound) {
 			return ErrSlotTextureMissing
 		}
 		if err != nil {
@@ -969,7 +998,7 @@ func (m *Mysql) setPlayerSlot(ctx context.Context, pid, owner int64, kind string
 	if _, err := tx.ExecContext(ctx, "UPDATE players SET "+col+"=?, updated_at=? WHERE id=?", nullableTID(tid), m.now(), pid); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
 // SetPlayerTextures points a player at texture ids (0 = clear).
@@ -981,10 +1010,30 @@ func (m *Mysql) setPlayerSlot(ctx context.Context, pid, owner int64, kind string
 // parameter". Binding the value the caller already knows is also one fewer
 // thing for the reader to unwrap.
 func (m *Mysql) SetPlayerTextures(ctx context.Context, pid, skinTid, capeTid int64) error {
-	_, err := m.db.ExecContext(ctx,
-		`UPDATE players SET tid_skin = ?, tid_cape = ? WHERE id = ?`,
-		nullableTID(skinTid), nullableTID(capeTid), pid)
-	return err
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, tid := range []int64{min(skinTid, capeTid), max(skinTid, capeTid)} {
+		if tid == 0 {
+			continue
+		}
+		_, _, kind, err := lockTexture(ctx, tx, tid)
+		if errors.Is(err, ErrNotFound) {
+			return ErrSlotTextureMissing
+		}
+		if err != nil {
+			return err
+		}
+		if (tid == skinTid && kind != "skin") || (tid == capeTid && kind != "cape") {
+			return ErrSlotTypeMismatch
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE players SET tid_skin=?,tid_cape=?,updated_at=? WHERE id=?`, nullableTID(skinTid), nullableTID(capeTid), m.now(), pid); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // nullableTID maps a legacy "0 means unset" texture id onto a NULL column.
@@ -995,13 +1044,37 @@ func nullableTID(tid int64) any {
 	return tid
 }
 
-// SetUserAvatar points users.avatar_tid at a texture the user owns
-// (tid=0 clears — blessing 更改头像/重置头像 semantics; legacy column
-// users.avatar carried the same tid meaning). Ownership is the CALLER's
-// job (webapi checks TextureOwner first); this method only writes.
+// SetUserAvatar validates ownership and type under the same lock as
+// DeleteTexture. A zero tid resets the avatar.
 func (m *Mysql) SetUserAvatar(ctx context.Context, uid, tid int64) error {
-	_, err := m.db.ExecContext(ctx,
-		`UPDATE users SET avatar_tid = ? WHERE id = ?`, nullableTID(tid), uid)
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := setAvatarTx(ctx, tx, uid, tid); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func setAvatarTx(ctx context.Context, tx *dbx.Tx, uid, tid int64) error {
+	if tid != 0 {
+		owner, _, kind, err := lockTexture(ctx, tx, tid)
+		if err != nil {
+			return err
+		}
+		if owner != uid {
+			return ErrForbidden
+		}
+		if kind != "skin" {
+			return ErrSlotTypeMismatch
+		}
+	}
+	if err := lockUser(ctx, tx, uid); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE users SET avatar_tid=? WHERE id=?`, nullableTID(tid), uid)
 	return err
 }
 

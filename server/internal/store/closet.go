@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"skin-nexus/server/internal/dbx"
 	"skin-nexus/server/internal/dialect"
 	"strings"
 )
@@ -180,29 +181,43 @@ func (m *Mysql) WearableTextures(ctx context.Context, uid int64, typ, q string, 
 // semantics). Another user's private texture is rejected as ErrNotFound so
 // closet enumeration cannot leak private hashes/urls.
 func (m *Mysql) AddClosetEntry(ctx context.Context, uid, tid int64, itemName string) (created bool, err error) {
-	var owner, pub int64
-	err = m.db.QueryRowContext(ctx,
-		`SELECT uid, public FROM textures WHERE id = ?`, tid).Scan(&owner, &pub)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, ErrNotFound
-	}
+	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
-	if owner != uid && pub == 0 {
-		return false, ErrNotFound // not discoverable — indistinguishable from missing
+	defer tx.Rollback()
+	created, err = addClosetTx(ctx, tx, uid, tid, itemName)
+	if err != nil {
+		return false, err
 	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return created, nil
+}
+
+func addClosetTx(ctx context.Context, tx *dbx.Tx, uid, tid int64, itemName string) (bool, error) {
+	owner, public, _, err := lockTexture(ctx, tx, tid)
+	if err != nil {
+		return false, err
+	}
+	if owner != uid && !public {
+		return false, ErrNotFound
+	}
+	if err := lockUser(ctx, tx, uid); err != nil {
+		return false, err
+	}
+	// The parent locks serialize all inserts and exclude both deletions.
+	// A plain existence read avoids gap locks on an absent legacy pair.
 	var one int
-	err = m.db.QueryRowContext(ctx,
-		`SELECT id FROM user_closet WHERE user_uid = ? AND texture_tid = ? LIMIT 1`,
-		uid, tid).Scan(&one)
+	err = tx.QueryRowContext(ctx, `SELECT id FROM user_closet WHERE user_uid=? AND texture_tid=? LIMIT 1`, uid, tid).Scan(&one)
 	if err == nil {
 		return false, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
-	if _, err := m.db.ExecContext(ctx,
+	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO user_closet (user_uid, texture_tid, item_name) VALUES (?, ?, ?)`,
 		uid, tid, nullableStr(itemName)); err != nil {
 		return false, err

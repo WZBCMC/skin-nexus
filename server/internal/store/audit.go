@@ -155,7 +155,7 @@ func (m *Mysql) SetOption(ctx context.Context, k, v string) error {
 	if err != nil {
 		return err
 	}
-	_, err = m.db.ExecContext(ctx, q, k, v)
+	_, err = m.db.Statements(ctx).ExecContext(ctx, q, k, v)
 	return err
 }
 

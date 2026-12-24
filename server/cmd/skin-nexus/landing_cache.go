@@ -31,5 +31,3 @@ type landingStatsCache struct {
 func (c *landingStatsCache) get(ctx context.Context, fetch func(context.Context) (landingStats, error)) (landingStats, error) {
 	return c.cache.Get(ctx, landingStatsTTL, fetch)
 }
-
-var landingCache landingStatsCache

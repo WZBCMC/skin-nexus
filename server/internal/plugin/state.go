@@ -30,6 +30,7 @@ type PluginMetaRecord struct {
 // host-table access here.
 type PlatformStore interface {
 	StateStore
+	WithPluginActivation(context.Context, func(context.Context) error) error
 
 	GetPluginConfig(ctx context.Context, name string) ([]byte, bool, error)
 	SetPluginConfig(ctx context.Context, name string, raw []byte) error

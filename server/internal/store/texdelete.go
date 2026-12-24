@@ -175,7 +175,16 @@ func (m *Mysql) DeleteTexture(ctx context.Context, tid, ownerUID, actorUID int64
 		return out, err
 	}
 	defer tx.Rollback()
+	out, err = m.deleteTextureTx(ctx, tx, tid, ownerUID, actorUID, force, reason)
+	if err != nil {
+		return out, err
+	}
+	return out, tx.Commit()
+}
 
+func (m *Mysql) deleteTextureTx(ctx context.Context, tx *dbx.Tx, tid, ownerUID, actorUID int64, force bool, reason string) (DeleteResult, error) {
+	var out DeleteResult
+	var err error
 	var uid int64
 	err = tx.QueryRowContext(ctx,
 		"SELECT uid, hash, type FROM textures WHERE id = ?"+tx.Engine().LockSQL(), tid).
@@ -224,7 +233,7 @@ func (m *Mysql) DeleteTexture(ctx context.Context, tid, ownerUID, actorUID int64
 		`SELECT COUNT(*) FROM textures WHERE hash = ?`, out.Hash).Scan(&out.ShareLeft); err != nil {
 		return out, fmt.Errorf("texture share count: %w", err)
 	}
-	return out, tx.Commit()
+	return out, nil
 }
 
 func textureRefs(ctx context.Context, tx *dbx.Tx, tid int64) (TextureRefs, error) {
@@ -259,26 +268,56 @@ func textureRefs(ctx context.Context, tx *dbx.Tx, tid int64) (TextureRefs, error
 	return refs, nil
 }
 
-// unbindTexture clears every reference to a texture. Characters fall back to
-// the built-in skin, which is what a NULL tid already means everywhere else.
-func unbindTexture(ctx context.Context, tx *dbx.Tx, tid int64, now time.Time) error {
-	// Match the slot writer's lock order: texture, players, then closet.
-	for _, q := range []string{
-		"UPDATE players SET tid_skin = NULL, updated_at = ? WHERE tid_skin = ?",
-		"UPDATE players SET tid_cape = NULL, updated_at = ? WHERE tid_cape = ?",
-	} {
-		if _, err := tx.ExecContext(ctx, q, now, tid); err != nil {
-			return fmt.Errorf("texture unbind: %w", err)
+// The locked parent prevents new references. Read candidate IDs without
+// locking ranges, then write by primary key in ascending order. Recheck the
+// predicate in case a concurrent clear, owner transfer or replacement won.
+// In particular, two forced deletions can share players in opposite slots.
+func visitReferences(ctx context.Context, tx *dbx.Tx, query string, visit func(int64) error, args ...any) error {
+	rows, err := tx.QueryContext(ctx, query+" ORDER BY id", args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return err
 		}
+		ids = append(ids, id)
 	}
-	stmts := []string{
-		`UPDATE users SET avatar_tid = NULL WHERE avatar_tid = ?`,
-		`DELETE FROM user_closet WHERE texture_tid = ?`,
+	if err := rows.Err(); err != nil {
+		return err
 	}
-	for _, q := range stmts {
-		if _, err := tx.ExecContext(ctx, q, tid); err != nil {
-			return fmt.Errorf("texture unbind: %w", err)
+	for _, id := range ids {
+		if err := visit(id); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func clearClosetRefs(ctx context.Context, tx *dbx.Tx, column string, value int64) error {
+	return visitReferences(ctx, tx, "SELECT id FROM user_closet WHERE "+column+"=?", func(id int64) error {
+		_, err := tx.ExecContext(ctx, "DELETE FROM user_closet WHERE id=? AND "+column+"=?", id, value)
+		return err
+	}, value)
+}
+
+// unbindTexture holds the texture first, then users, players and closet.
+func unbindTexture(ctx context.Context, tx *dbx.Tx, tid int64, now time.Time) error {
+	if err := visitReferences(ctx, tx, "SELECT id FROM users WHERE avatar_tid=?", func(id int64) error {
+		_, err := tx.ExecContext(ctx, "UPDATE users SET avatar_tid=NULL WHERE id=? AND avatar_tid=?", id, tid)
+		return err
+	}, tid); err != nil {
+		return fmt.Errorf("unbind avatars: %w", err)
+	}
+	if err := visitReferences(ctx, tx, "SELECT id FROM players WHERE tid_skin=? OR tid_cape=?", func(id int64) error {
+		_, err := tx.ExecContext(ctx, `UPDATE players SET tid_skin=NULLIF(tid_skin,?),tid_cape=NULLIF(tid_cape,?),updated_at=?
+ WHERE id=? AND (tid_skin=? OR tid_cape=?)`, tid, tid, now, id, tid, tid)
+		return err
+	}, tid, tid); err != nil {
+		return fmt.Errorf("unbind players: %w", err)
+	}
+	return clearClosetRefs(ctx, tx, "texture_tid", tid)
 }

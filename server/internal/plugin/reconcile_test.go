@@ -165,6 +165,9 @@ func TestShutdownInterruptsClaimedStepAtGraceExpiry(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("step did not call account service")
 	}
+	if err := q.RequestCancel(t.Context(), "active"); err != nil {
+		t.Fatal(err)
+	}
 	grace, expire := context.WithCancel(t.Context())
 	defer expire()
 	stopped := make(chan error, 1)
@@ -179,6 +182,20 @@ func TestShutdownInterruptsClaimedStepAtGraceExpiry(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("claimed step ignored shutdown")
 	}
+	check := func() {
+		t.Helper()
+		j, err := q.Get(t.Context(), "active")
+		if err != nil || j.State != "cancelled" || j.LeaseOwner != "" || !j.LeaseUntil.IsZero() || j.FinishedAt.IsZero() {
+			t.Fatalf("lost durable cancellation: %+v %v", j, err)
+		}
+	}
+	check()
+	restarted := NewHost(m.cfg)
+	defer restarted.Close()
+	if err := restarted.Load(root); err != nil {
+		t.Fatal(err)
+	}
+	check()
 }
 
 func TestRollbackRestoresProvenanceAcrossRestart(t *testing.T) {
@@ -333,5 +350,150 @@ func TestShutdownCancelsDetachedPluginWorkAndJoins(t *testing.T) {
 	finish()
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPausedJobWaitsForAccount(t *testing.T) {
+	ctx := t.Context()
+	root := putPlugin(t, "probe", strings.Replace(probeManifest, `"schedule:jobs"`, `"schedule:jobs","players:read"`, 1),
+		`skin.jobs.register("watch",function(){return {done:skin.players.list().ok}});`)
+	st := newMemPlatformStore()
+	if err := st.SetOption(ctx, optionKey("probe"), "1"); err != nil {
+		t.Fatal(err)
+	}
+	q := jobStore(t)
+	if err := q.Create(ctx, jobs.Job{ID: "delayed", Plugin: "probe", Handler: "watch", OwnerUID: 1, State: "paused", Payload: []byte("{}"), MaxAttempts: 1}); err != nil {
+		t.Fatal(err)
+	}
+	m := NewHost(RuntimeConfig{Dir: root, Jobs: q, Store: st})
+	defer m.Close()
+	if err := m.Load(root); err != nil {
+		t.Fatal(err)
+	}
+	// Drive the same tick the workers use while startup is stalled.
+	m.runOneJob("early")
+	if j, err := q.Get(ctx, "delayed"); err != nil || j.State != "queued" || !j.StartedAt.IsZero() {
+		t.Fatalf("premature claim: %+v %v", j, err)
+	}
+	m.SetAccountService(&fakeAccount{})
+	m.runOneJob("ready")
+	if j, err := q.Get(ctx, "delayed"); err != nil || j.State != "done" || j.Attempts != 0 || j.LastError != "" {
+		t.Fatalf("restored job: %+v %v", j, err)
+	}
+}
+
+func TestDisableAfterStartupFailure(t *testing.T) {
+	ctx := t.Context()
+	root := putPlugin(t, "cdn", cdnManifest, `throw new Error("broken")`)
+	st := newMemPlatformStore()
+	if err := st.SetOption(ctx, optionKey("cdn"), "1"); err != nil {
+		t.Fatal(err)
+	}
+	start := func() *Manager {
+		m := NewHost(RuntimeConfig{Dir: root, Store: st})
+		t.Cleanup(func() { m.Close() })
+		if err := m.Load(root); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	m := start()
+	if m.statusOf("cdn").State != "error" {
+		t.Fatal("expected failed startup")
+	}
+	if err := m.Disable(ctx, "cdn"); err != nil {
+		t.Fatal(err)
+	}
+	m.Close()
+	writePlugin(t, root, "cdn", cdnManifest, cdnScript)
+	m = start()
+	if m.enabledOption(ctx, "cdn") || m.statusOf("cdn").State != "disabled" || m.instances["cdn"].rt != nil {
+		t.Fatal("repair re-enabled plugin")
+	}
+}
+
+func TestJSRegistrationSealedDuringDispatch(t *testing.T) {
+	manifest := `{"name":"probe","version":"1.0.0","hookApi":2,"entrypoint":"index.js","permissions":["events:subscribe","profiles:read","http:routes"],"routes":[{"method":"GET","path":"/test","tier":"public"}]}`
+	root := putPlugin(t, "probe", manifest, `
+ skin.events.on("player.added",function(){})
+ skin.hooks.onUserProfileFilter(function(){})
+ skin.route("GET","/test",function(){
+ let count=0
+ try{skin.events.on("player.added",function(){})}catch(e){count++}
+ try{skin.hooks.onUserProfileFilter(function(){})}catch(e){count++}
+ try{skin.route("GET","/test",function(){})}catch(e){count++}
+ return count
+ })`)
+	m := newTestHost(t, root)
+	if err := m.Load(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Enable(t.Context(), "probe"); err != nil {
+		t.Fatal(err)
+	}
+	rt := m.instances["probe"].rt
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			m.dispatchEvent(eventItem{kind: eventGeneric, payload: EventPayload{Kind: "player.added"}})
+			m.ProfileFilter(t.Context(), &UserProfileFilter{})
+		}
+	}()
+	for range 100 {
+		if code, got := rt.callRoute(t.Context(), rt.routes[0], map[string]any{}, nil); code != 200 || got != int64(3) {
+			t.Errorf("registration result: %d %v", code, got)
+			break
+		}
+	}
+	<-done
+	if len(rt.hooks.events["player.added"]) != 1 || len(rt.hooks.profile) != 1 || len(rt.routes) != 1 {
+		t.Fatal("published callbacks mutated")
+	}
+}
+
+func TestJSGetterDeadlineAndCancellation(t *testing.T) {
+	root := putPlugin(t, "probe", strings.Replace(probeManifest, `"schedule:jobs"`, `"schedule:jobs","profiles:read","players:read"`, 1), `
+ skin.jobs.register("watch", function(j){
+ if(j.payload.fail)return {get done(){throw new Error("getter")}}
+ if(j.payload.ok)return {done:true}
+ return {get done(){skin.players.list();while(true){}}}
+ })
+ skin.hooks.onUserProfileFilter(function(){return {get SKIN(){while(true){}}}},{timeoutMS:20})
+ `)
+	m := newJobHost(t, root, jobStore(t))
+	rt := m.instances["probe"].jobRt
+	account := &blockingJobAccount{started: make(chan struct{})}
+	m.SetAccountService(account)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := rt.runJobStep(ctx, &jobs.Job{Handler: "watch", OwnerUID: 1, Payload: []byte("{}")})
+		done <- err
+	}()
+	select {
+	case <-account.started:
+		cancel()
+	case <-time.After(2 * time.Second):
+		t.Fatal("getter did not run under job identity")
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("missed interruption")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("export ignored cancellation")
+	}
+	if _, err := rt.runJobStep(t.Context(), &jobs.Job{Handler: "watch", Payload: []byte(`{"fail":true}`)}); err == nil {
+		t.Fatal("getter panic escaped conversion")
+	}
+	if res, err := rt.runJobStep(t.Context(), &jobs.Job{Handler: "watch", Payload: []byte(`{"ok":true}`)}); err != nil || !res.Done {
+		t.Fatalf("VM not reusable: %+v %v", res, err)
+	}
+	m.ProfileFilter(t.Context(), &UserProfileFilter{})
+	if m.instances["probe"].rt.timeouts != 1 {
+		t.Fatal("filter export escaped deadline")
 	}
 }

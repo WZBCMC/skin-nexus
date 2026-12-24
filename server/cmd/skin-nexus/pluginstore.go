@@ -14,6 +14,10 @@ import (
 // the translation.
 type pluginStore struct{ st *store.Mysql }
 
+func (p pluginStore) WithPluginActivation(ctx context.Context, fn func(context.Context) error) error {
+	return p.st.DBX().InTransaction(ctx, fn)
+}
+
 func (p pluginStore) GetOption(ctx context.Context, k string) (string, bool, error) {
 	return p.st.GetOption(ctx, k)
 }

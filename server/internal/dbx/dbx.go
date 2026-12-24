@@ -148,6 +148,37 @@ func (d *DB) BeginTx(ctx context.Context, opts *sql.TxOptions) (*Tx, error) {
 	return &Tx{Tx: tx, db: d}, nil
 }
 
+// Statements is the common, dialect-aware surface for pools and transactions.
+type Statements interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+type transactionKey struct{ pool *DB }
+
+// InTransaction lets cooperating stores share one transaction. Only queries
+// explicitly using Statements participate. The callback must finish all work
+// using the derived context before returning.
+func (d *DB) InTransaction(ctx context.Context, fn func(context.Context) error) error {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := fn(context.WithValue(ctx, transactionKey{d}, tx)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (d *DB) Statements(ctx context.Context) Statements {
+	if tx, ok := ctx.Value(transactionKey{d}).(*Tx); ok {
+		return tx
+	}
+	return d
+}
+
 // Tx is a transaction on a DB. It shadows sql.Tx's statement methods so no
 // call site can accidentally send `?` placeholders to PostgreSQL.
 type Tx struct {

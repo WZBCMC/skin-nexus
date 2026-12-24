@@ -65,6 +65,8 @@ description: "SkinNexus 插件创作规范（宿主 v2）：plugin.json 清单�
   本地上传可在风险确认后安装，并在插件列表永久标注来源与信任等级。
 - 作者打包/签名/发布 registry 的完整流程见 [`plugin-publishing.md`](plugin-publishing.md)。
 - 安装状态在 `<data>/plugins/.state/`；手动放目录仍可用于开发，但不会获得签名校验/回滚。
+- 安装与回滚在切换目录前记录包来源、签名状态和文件摘要。启动时先恢复未完成的切换，再核对目录内容。已管理的目录被改动后需重新安装，版本号相同也不能沿用原签名。
+- 事件、Guard、钩子、路由和任务处理函数只在入口脚本加载时注册。宿主在账号服务就绪后才领取任务。取消中的任务若因停机失去执行者，租约过期后会转为已取消。
 
 ### 2.1 签名 bundle 格式
 
@@ -189,7 +191,8 @@ skin.store.collection("notes").list({ prefix: "", limit: 100 });
 - 集合：单文档 ≤256 KiB（且受 `maxBytes` 约束），每集合 ≤1 万行（且受 `maxRows` 约束）。
 - 宿主托管迁移：`schemaVersion` 递增时，在启用/重载时调用
   `skin.store.onInstall(fn)`（0→N）或 `skin.store.onUpgrade(fn)`（旧→新，`fn` 收到 `{from,to}`）；
-  迁移失败会关闭 VM 并把插件标为 error。迁移只能调用 `skin.config` / `skin.store`。
+  宿主先验证配置和全部 VM，再将迁移数据、版本标记和插件元数据一并提交。升级失败时保留原配置和原数据版本。
+  迁移只能调用 `skin.config` / `skin.store`。
 - 禁用不删数据；卸载默认保留命名空间数据。彻底清理走 API
   `DELETE /api/admin/v1/plugins/{name}?purge=1`（面板暂未提供该入口），审计 `plugin_uninstall` 记录 `purge` 值。
 
