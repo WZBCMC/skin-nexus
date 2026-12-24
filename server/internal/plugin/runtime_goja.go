@@ -442,8 +442,12 @@ func (rt *runtime) record(err error) {
 	if len(msg) > 512 {
 		msg = msg[:512]
 	}
+	// withTimeout has returned. Publish both fields as one List snapshot
+	// and release the VM lock before calling the host logger.
+	rt.mu.Lock()
 	rt.lastErr = msg
 	rt.logs = appendBounded(rt.logs, "[error] "+msg)
+	rt.mu.Unlock()
 	if rt.logSink != nil {
 		rt.logSink(fmt.Sprintf("plugin %s: %s", rt.info.Name, msg))
 	}
