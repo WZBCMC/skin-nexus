@@ -26,6 +26,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -500,11 +501,10 @@ func main() {
 	if unionOut != nil {
 		unionOut.SetAccess(accessLog)
 	}
-	go func() {
-		ticker := time.NewTicker(6 * time.Hour)
-		defer ticker.Stop()
-		for range ticker.C {
-			bg := context.Background()
+	maintenanceCtx, stopMaintenance := context.WithCancel(context.Background())
+	var maintenance sync.WaitGroup
+	maintenance.Go(func() {
+		runMaintenance(maintenanceCtx, 6*time.Hour, func(bg context.Context) {
 			if n, err := st.PurgeAccessLogs(bg, 90*24*time.Hour); err == nil && n > 0 {
 				slog.Info("access_logs: purged rows older than 90d", "count", n)
 			}
@@ -531,16 +531,22 @@ func main() {
 			} else if n > 0 {
 				slog.Info("ygg_join_sessions: purged expired row(s)", "count", n)
 			}
-		}
-	}()
+		})
+	})
 	backend := webapi.New(st, ts, yggSvc)
+	// Keep a wedged SMTP service independent of hub and indexing capacity.
+	backend.MailTasks = jobs.NewBackground(8, 64)
+	backend.UnionTasks = jobs.NewBackground(8, 128)
 	// IndexNow (2026-11-15 拍板：默认关 + 面板开关): the env seeds the
 	// default, the panel toggle is read per call, and enabling submits site
 	// URLs to Microsoft/Bing. The endpoint is a protocol constant — nothing
 	// here is user-influenced routing.
 	indexNow := &indexnow.Client{
+		Tasks: jobs.NewBackground(4, 64),
 		Enabled: func() bool {
-			if v, ok, err := st.GetOption(context.Background(), "indexnow_enabled"); err == nil && ok {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if v, ok, err := st.GetOption(ctx, "indexnow_enabled"); err == nil && ok {
 				return v == "1" || v == "true"
 			}
 			return cfg.IndexNowEnabled
@@ -690,6 +696,7 @@ func main() {
 		}
 	}
 	rateLimiter := ratelimit.New(cfg.RateLimitAuth, 10*time.Minute, cfg.LoginFailLimit, 15*time.Minute)
+	defer rateLimiter.Stop()
 	yggSvc.Limiter = rateLimiter
 	backend.Limiter = rateLimiter
 	if unionOut != nil {
@@ -735,7 +742,7 @@ func main() {
 	admin.OnSettingChanged = func(key, value string) {
 		switch key {
 		case "union_enabled":
-			ustack.setEnabled(context.Background(), value == "1")
+			ustack.setEnabled(unionCtx, value == "1")
 			slog.Info("union: hot toggle", "value", value)
 		case "union_api_root":
 			if err := ustack.setAPIRoot(value); err != nil {
@@ -841,38 +848,37 @@ func main() {
 		if unionOut == nil || !unionOut.Enabled() {
 			return
 		}
-		go func() {
+		if !backend.UnionTasks.TryGo(func(parent context.Context) {
 			for _, p := range players {
+				if parent.Err() != nil {
+					slog.Warn("union sync delete interrupted", "uid", uid)
+					return
+				}
 				uuid, name := p[0], p[1]
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 				err := unionOut.SyncProfileDelete(ctx, uuid)
 				cancel()
 				if err != nil {
-					st.InsertAudit(context.Background(), 0, "union_sync_delete_failed",
+					audit, finish := context.WithTimeout(parent, 2*time.Second)
+					st.InsertAudit(audit, 0, "union_sync_delete_failed",
 						map[string]interface{}{"uid": uid, "uuid": uuid, "name": name, "error": err.Error()})
+					finish()
 					slog.Warn("union sync delete failed", "uid", uid, "uuid", uuid, "name", name, "error", err)
 				}
 			}
-		}()
+		}) {
+			slog.Warn("union sync delete queue unavailable", "uid", uid, "profiles", len(players))
+			audit, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			st.InsertAudit(audit, 0, "union_sync_delete_failed", map[string]any{"uid": uid, "error": "union sync queue unavailable"})
+		}
 	}
 	admin.SetSharedClientID(cfg.SharedClientID) // guards shared launcher client deletion
 	// Admin player deletion (B3): same best-effort union announcement as
 	// user deletion — retire the profile on the hub so cross-site clients
 	// stop seeing it.
 	admin.OnPlayerDeleted = func(uuid, name string) {
-		if unionOut == nil || !unionOut.Enabled() {
-			return
-		}
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			err := unionOut.SyncProfileDelete(ctx, uuid)
-			cancel()
-			if err != nil {
-				st.InsertAudit(context.Background(), 0, "union_sync_delete_failed",
-					map[string]interface{}{"uuid": uuid, "name": name, "error": err.Error()})
-				slog.Warn("union sync delete failed (admin player)", "uuid", uuid, "name", name, "error", err)
-			}
-		}()
+		backend.SyncProfileDelete(context.Background(), uuid, name)
 	}
 	// Admin player rename: this path writes through the store, so it does not
 	// pass the account service where the other rename announcement lives — the
@@ -1163,24 +1169,35 @@ func main() {
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	var listenErr error
 	select {
-	case err := <-serveErr:
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logx.Fatal("server: listen failed", "addr", addr, "error", err)
-		}
+	case listenErr = <-serveErr:
 	case sig := <-stop:
-		// Docker/systemd stop sends SIGTERM: drain in-flight requests instead
-		// of dropping uploads and texture downloads mid-response. 8s stays
-		// inside Docker's default 10s stop timeout before SIGKILL.
 		slog.Info("received signal, shutting down", "sig", sig)
-		unionCancel()
-		_ = pluginHost.Close()
-		sastack.stopRetention()
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(ctx); err != nil {
-			slog.Info("graceful shutdown", "error", err)
-		}
+	}
+	signal.Stop(stop)
+
+	// Requests can still submit work and call plugins until Shutdown drains
+	// them. Let independent queues use the same remaining grace period.
+	grace, finish := context.WithTimeout(context.Background(), 9*time.Second)
+	defer finish()
+	drain, cancel := context.WithTimeout(grace, 8*time.Second)
+	if err := drainHTTP(drain, srv); err != nil {
+		slog.Warn("forced HTTP close", "error", err)
+	}
+	cancel()
+	stopMaintenance()
+	unionCancel()
+	var shutdown sync.WaitGroup
+	for _, queue := range []*jobs.Background{backend.MailTasks, backend.UnionTasks, indexNow.Tasks} {
+		shutdown.Go(func() { queue.Shutdown(grace) })
+	}
+	shutdown.Go(ustack.wait)
+	shutdown.Go(func() { _ = pluginHost.Close() })
+	maintenance.Wait()
+	shutdown.Wait()
+	if listenErr != nil && !errors.Is(listenErr, http.ErrServerClosed) {
+		logx.Fatal("server: listen failed", "addr", addr, "error", listenErr)
 	}
 }
 

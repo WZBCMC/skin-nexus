@@ -30,6 +30,7 @@ import (
 	"skin-nexus/server/internal/dbx"
 	"skin-nexus/server/internal/i18n"
 	"skin-nexus/server/internal/indexnow"
+	"skin-nexus/server/internal/jobs"
 	"skin-nexus/server/internal/origingate"
 	"skin-nexus/server/internal/plugin"
 	"skin-nexus/server/internal/ratelimit"
@@ -117,7 +118,8 @@ type Backend struct {
 	// IndexNow pings search engines when a public detail page changes
 	// (nil = off; main wires the client, whose Enabled resolver backs the
 	// settings-panel toggle).
-	IndexNow *indexnow.Client
+	IndexNow              *indexnow.Client
+	MailTasks, UnionTasks *jobs.Background
 	// v2 generic events/guards (nil = no plugins).
 	CheckGuard func(ctx context.Context, kind string, p plugin.EventPayload) error
 	OnEvent    func(ctx context.Context, kind string, p plugin.EventPayload)
@@ -208,20 +210,25 @@ func writeAccountErr(w http.ResponseWriter, err *account.Error) {
 	writeJSON(w, err.Status(), err.Body())
 }
 
-// The three Union announcements share one shape and are written out three
-// times on purpose. Each leg is async and best-effort: it must never block or
-// fail the player's own request, it bounds itself at 5s on a fresh context
-// (the caller's dies with the request, and the announcement has to outlive it),
-// and a failed call leaves an audit row the station owner can act on with the
-// roster-sync button instead of discovering a silent divergence from the hub.
-//
-// What is NOT shared is the InsertAudit call. Folding these three into one
-// helper that assembles its action name — as a parameter, or worse from a leg
-// word — takes the literal out of the emitter call, and the bilingual-audit gate
-// in scripts/check-locales.mjs collects actions by reading the depth-one string
-// arguments of every emitter call. It went red on exactly that refactor: the new
-// action looked untranslated, and the dictionary entry it was aiming at looked
-// like dead copy.
+// Run sync independently of the originating request. Keep the literal
+// InsertAudit actions in each caller for the bilingual audit inventory.
+func (b *Backend) announceProfile(send func(context.Context) error, failed func(context.Context, error)) {
+	report := func(parent context.Context, err error) {
+		ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+		defer cancel()
+		failed(ctx, err)
+	}
+	if !b.UnionTasks.TryGo(func(parent context.Context) {
+		ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+		err := send(ctx)
+		cancel()
+		if err != nil {
+			report(parent, err)
+		}
+	}) {
+		report(context.Background(), errors.New("union sync queue unavailable"))
+	}
+}
 
 // SyncProfileCreate announces a new profile to the Union hub (shared by the web
 // handler and the account service).
@@ -229,15 +236,11 @@ func (b *Backend) SyncProfileCreate(ctx context.Context, uuid, name string) {
 	if b.union == nil || !b.union.Enabled() {
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := b.union.SyncProfileCreate(ctx, uuid, name); err != nil {
-			b.Store.InsertAudit(context.Background(), 0, "union_sync_create_failed",
-				map[string]interface{}{"uuid": uuid, "name": name, "error": err.Error()})
-			slog.Warn("union sync create failed", "uuid", uuid, "name", name, "error", err)
-		}
-	}()
+	b.announceProfile(func(ctx context.Context) error { return b.union.SyncProfileCreate(ctx, uuid, name) }, func(audit context.Context, err error) {
+		b.Store.InsertAudit(audit, 0, "union_sync_create_failed",
+			map[string]interface{}{"uuid": uuid, "name": name, "error": err.Error()})
+		slog.Warn("union sync create failed", "uuid", uuid, "name", name, "error", err)
+	})
 }
 
 // SyncProfileRename announces a rename under the uuid that did not move.
@@ -245,15 +248,11 @@ func (b *Backend) SyncProfileRename(ctx context.Context, uuid, name string) {
 	if b.union == nil || !b.union.Enabled() {
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := b.union.SyncProfileRename(ctx, uuid, name); err != nil {
-			b.Store.InsertAudit(context.Background(), 0, "union_sync_rename_failed",
-				map[string]interface{}{"uuid": uuid, "name": name, "error": err.Error()})
-			slog.Warn("union sync rename failed", "uuid", uuid, "name", name, "error", err)
-		}
-	}()
+	b.announceProfile(func(ctx context.Context) error { return b.union.SyncProfileRename(ctx, uuid, name) }, func(audit context.Context, err error) {
+		b.Store.InsertAudit(audit, 0, "union_sync_rename_failed",
+			map[string]interface{}{"uuid": uuid, "name": name, "error": err.Error()})
+		slog.Warn("union sync rename failed", "uuid", uuid, "name", name, "error", err)
+	})
 }
 
 // SyncProfileDelete retires a profile the hub is still publishing for us.
@@ -261,15 +260,11 @@ func (b *Backend) SyncProfileDelete(ctx context.Context, uuid, name string) {
 	if b.union == nil || !b.union.Enabled() {
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := b.union.SyncProfileDelete(ctx, uuid); err != nil {
-			b.Store.InsertAudit(context.Background(), 0, "union_sync_delete_failed",
-				map[string]interface{}{"uuid": uuid, "name": name, "error": err.Error()})
-			slog.Warn("union sync delete failed", "uuid", uuid, "name", name, "error", err)
-		}
-	}()
+	b.announceProfile(func(ctx context.Context) error { return b.union.SyncProfileDelete(ctx, uuid) }, func(audit context.Context, err error) {
+		b.Store.InsertAudit(audit, 0, "union_sync_delete_failed",
+			map[string]interface{}{"uuid": uuid, "name": name, "error": err.Error()})
+		slog.Warn("union sync delete failed", "uuid", uuid, "name", name, "error", err)
+	})
 }
 
 // webAccessLog records a web-side entry with the request's IP/UA attached

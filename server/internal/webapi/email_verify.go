@@ -108,13 +108,18 @@ func (b *Backend) sendVerificationMail(ctx context.Context, uid int64, address s
 // account that was in fact created). The context outlives the request on
 // purpose.
 func (b *Backend) sendVerificationMailDetached(uid int64, address string, lang string) {
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), verifyMailTimeout)
+	if !b.MailTasks.TryGo(func(parent context.Context) {
+		ctx, cancel := context.WithTimeout(parent, verifyMailTimeout)
 		defer cancel()
 		if err := b.sendVerificationMail(ctx, uid, address, 0, lang); err != nil {
 			slog.Info("register: verification mail", "uid", uid, "error", err)
 		}
-	}()
+	}) {
+		slog.Warn("register: verification queue unavailable", "uid", uid)
+		audit, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		b.Store.InsertAudit(audit, uid, "email_verify_mail_failed", map[string]any{"to": redact.Email(address), "error": "mail queue unavailable"})
+	}
 }
 
 // handleEmailVerifyRequest: POST /api/v1/email/verify — mail a fresh link to

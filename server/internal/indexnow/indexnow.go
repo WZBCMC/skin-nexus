@@ -12,8 +12,10 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"time"
 
+	"skin-nexus/server/internal/jobs"
 	"skin-nexus/server/internal/outbound"
 )
 
@@ -31,6 +33,7 @@ var KeyShape = regexp.MustCompile(`^[a-zA-Z0-9\-_]{8,128}$`)
 // Client is safe for concurrent use. Enabled resolves per call so the
 // settings-panel toggle applies without a restart.
 type Client struct {
+	Tasks    *jobs.Background
 	Enabled  func() bool
 	Key      string
 	Host     string // site hostname, the "host" field per protocol
@@ -133,9 +136,12 @@ func (c *Client) PushAsync(urls []string) {
 	if !c.active() {
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	urls = slices.Clone(urls)
+	if !c.Tasks.TryGo(func(parent context.Context) {
+		ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 		defer cancel()
 		c.Push(ctx, urls)
-	}()
+	}) {
+		slog.Warn("indexnow: background queue unavailable", "urls", len(urls))
+	}
 }

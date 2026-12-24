@@ -217,15 +217,22 @@ func (b *Backend) handleForgotPassword(w http.ResponseWriter, r *http.Request) {
 	// host, past the SPA's own 15s abort. Fire it off the request, the way
 	// registration already does; the log carries the diagnostic for the
 	// operator, who is the only party that can act on it.
-	go func() {
+	failed := func(parent context.Context, err error) {
+		slog.Warn("password-reset mail", "to", redact.Email(req.Email), "error", err)
+		audit, cancel := context.WithTimeout(parent, 2*time.Second)
+		defer cancel()
+		b.Store.InsertAudit(audit, uid, "password_reset_mail_failed", map[string]any{
+			"to": redact.Email(req.Email), "error": err.Error(),
+		})
+	}
+	if !b.MailTasks.TryGo(func(parent context.Context) {
 		subject, text, html := webi18n.ResetMail(lang, cfg.SiteName, link, 30, palette)
-		if err := cfg.SendPart(mailer.Message{To: req.Email, Subject: subject, Text: text, HTML: html, Lang: lang}); err != nil {
-			slog.Warn("password-reset mail", "to", redact.Email(req.Email), "error", err)
-			b.Store.InsertAudit(context.Background(), uid, "password_reset_mail_failed", map[string]any{
-				"to": redact.Email(req.Email), "error": err.Error(),
-			})
+		if err := cfg.SendPartContext(parent, mailer.Message{To: req.Email, Subject: subject, Text: text, HTML: html, Lang: lang}); err != nil {
+			failed(parent, err)
 		}
-	}()
+	}) {
+		failed(r.Context(), errors.New("mail queue unavailable"))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
