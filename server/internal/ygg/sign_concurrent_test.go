@@ -7,7 +7,9 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 )
 
 func ephemeralSigner(t testing.TB) *LocalSigner {
@@ -48,6 +50,42 @@ func TestConcurrentSignaturesAreScopedToExactValueAndKey(t *testing.T) {
 		}
 	}
 	wg.Wait()
+}
+
+func TestOneUnderlyingSignaturePerConcurrentKeyAndValue(t *testing.T) {
+	signers := []*LocalSigner{ephemeralSigner(t), ephemeralSigner(t)}
+	synctest.Test(t, func(t *testing.T) {
+		var wg sync.WaitGroup
+		var calls atomic.Int32
+		release := make(chan struct{})
+		for _, s := range signers {
+			sign := s.sign
+			s.sign = func(value string) (string, error) {
+				calls.Add(1)
+				<-release
+				return sign(value)
+			}
+			for _, value := range []string{"dmFsdWUx", "dmFsdWUy"} {
+				for range 12 {
+					wg.Go(func() {
+						if _, err := s.SignValue(value); err != nil {
+							t.Error(err)
+						}
+					})
+				}
+			}
+		}
+		// Every caller is now blocked on either release or singleflight.
+		synctest.Wait()
+		close(release)
+		wg.Wait()
+		if got := calls.Load(); got != 4 {
+			t.Fatalf("underlying signatures = %d, want 4", got)
+		}
+		if _, err := signers[0].SignValue("dmFsdWUx"); err != nil || calls.Load() != 5 {
+			t.Fatal("completed signature was cached", err)
+		}
+	})
 }
 
 func BenchmarkSignSameValueParallel(b *testing.B) {

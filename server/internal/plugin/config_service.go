@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 )
 
 var (
@@ -38,6 +39,9 @@ func (m *Manager) loadConfig(ctx context.Context, name string, info Info) (*Conf
 			dec.UseNumber()
 			if err := dec.Decode(&raw); err != nil {
 				return schema, newConfigState(nil), fmt.Errorf("config: %w", err)
+			}
+			if raw == nil || dec.Decode(new(any)) != io.EOF {
+				return schema, newConfigState(nil), errors.New("config: expected one JSON object")
 			}
 		}
 		for key := range schema.SecretFields() {
@@ -94,6 +98,11 @@ func (m *Manager) PluginConfig(name string) (*ConfigView, error) {
 // secret ("********") preserves the stored value, which lets the admin form
 // round-trip without ever sending the plaintext back to the browser.
 func (m *Manager) SavePluginConfig(ctx context.Context, name string, values map[string]any) (*ConfigView, error) {
+	finish, err := m.beginChange(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
 	m.mu.RLock()
 	inst, ok := m.instances[name]
 	if !ok {
@@ -101,11 +110,11 @@ func (m *Manager) SavePluginConfig(ctx context.Context, name string, values map[
 		return nil, ErrPluginNotFound
 	}
 	schema := inst.configSchema
-	old := inst.config.all()
 	m.mu.RUnlock()
 	if schema == nil {
 		return nil, ErrPluginNoConfig
 	}
+	old := inst.config.all()
 	st := m.platformStore()
 	if st == nil {
 		return nil, ErrPluginNoStore

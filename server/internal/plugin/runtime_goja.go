@@ -76,8 +76,9 @@ type runtime struct {
 	vm   *goja.Runtime
 	mu   sync.Mutex
 
-	hooks  hookSet
-	routes []routeEntry
+	guardVM *runtime // owned by the request VM, never shared with a route or job
+	hooks   hookSet
+	routes  []routeEntry
 
 	lastErr    string
 	logs       []string
@@ -88,7 +89,8 @@ type runtime struct {
 
 	// loadErr captures registration-time failures (bad permission, bad route)
 	// so RunString can surface them as a load failure.
-	loadErr error
+	loadErr      error
+	guardsSealed bool
 
 	defaults    timeouts
 	logSink     func(string)
@@ -112,7 +114,10 @@ type timeouts struct {
 	hook, auth, route, load time.Duration
 }
 
-func newRuntime(info Info, t timeouts, logSink func(string), cfg *configState, store *storeService, hostInfo func() HostInfo, account func() AccountService, jobStore *jobs.Store) (*runtime, error) {
+func newRuntime(ctx context.Context, info Info, t timeouts, logSink func(string), cfg *configState, store *storeService, hostInfo func() HostInfo, account func() AccountService, jobStore *jobs.Store) (*runtime, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	src, err := os.ReadFile(info.ScriptPath)
 	if err != nil {
 		return nil, fmt.Errorf("read entrypoint: %w", err)
@@ -138,18 +143,26 @@ func newRuntime(info Info, t timeouts, logSink func(string), cfg *configState, s
 		loadTimeout = 2 * time.Second
 	}
 	interrupted := make(chan struct{})
-	timer := time.AfterFunc(loadTimeout, func() {
+	loadCtx, cancel := context.WithTimeout(ctx, loadTimeout)
+	defer cancel()
+	stop := context.AfterFunc(loadCtx, func() {
 		rt.vm.Interrupt(errTimeout)
 		close(interrupted)
 	})
+	rt.routeCtx = loadCtx
 	_, err = rt.vm.RunString(string(src))
+	rt.routeCtx = nil
+	rt.guardsSealed = true
 	// A fired callback must finish before the VM can be published or closed.
-	if !timer.Stop() {
+	if !stop() {
 		<-interrupted
 	}
 	rt.vm.ClearInterrupt()
 	if err != nil {
 		return nil, fmt.Errorf("run entrypoint: %w", err)
+	}
+	if err := loadCtx.Err(); err != nil {
+		return nil, err
 	}
 	if rt.loadErr != nil {
 		return nil, rt.loadErr
@@ -411,8 +424,15 @@ func optTimeoutMS(vm *goja.Runtime, v goja.Value) int {
 
 // withTimeout runs a VM closure under an interrupt deadline.
 func (rt *runtime) withTimeout(d time.Duration, run func() (goja.Value, error)) (goja.Value, error) {
+	return rt.withContextTimeout(context.Background(), d, run)
+}
+
+func (rt *runtime) withContextTimeout(ctx context.Context, d time.Duration, run func() (goja.Value, error)) (goja.Value, error) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if rt.vm == nil {
 		return nil, errors.New("plugin: runtime closed")
 	}
@@ -420,17 +440,20 @@ func (rt *runtime) withTimeout(d time.Duration, run func() (goja.Value, error)) 
 	vm := rt.vm
 	var guard sync.Mutex
 	done := false
-	timer := time.AfterFunc(d, func() {
+	interrupt := func() {
 		guard.Lock()
 		defer guard.Unlock()
 		if !done {
 			vm.Interrupt(errTimeout)
 		}
-	})
+	}
+	stop := context.AfterFunc(ctx, interrupt)
+	timer := time.AfterFunc(d, interrupt)
 	defer func() {
 		guard.Lock()
 		done = true
 		guard.Unlock()
+		stop()
 		timer.Stop()
 		vm.ClearInterrupt()
 	}()
@@ -713,7 +736,8 @@ func (rt *runtime) callRoute(ctx context.Context, e routeEntry, req map[string]i
 	rt.routeCalls++
 	rt.mu.Unlock()
 	ip, _ := req["ip"].(string)
-	val, err := rt.withTimeout(e.timeout, func() (goja.Value, error) {
+	var exported any
+	_, err := rt.withContextTimeout(ctx, e.timeout, func() (goja.Value, error) {
 		rt.routeUser = id
 		rt.routeCtx = ctx
 		rt.routeIP = ip
@@ -722,17 +746,18 @@ func (rt *runtime) callRoute(ctx context.Context, e routeEntry, req map[string]i
 			rt.routeCtx = nil
 			rt.routeIP = ""
 		}()
-		return e.fn(goja.Undefined(), rt.vm.ToValue(req))
+		val, err := e.fn(goja.Undefined(), rt.vm.ToValue(req))
+		if err == nil && val != nil && !goja.IsUndefined(val) {
+			exported = val.Export()
+		} else {
+			exported = map[string]any{}
+		}
+		return nil, err
 	})
-	_ = ctx
 	if err != nil {
 		rt.record(err)
 		return 503, map[string]interface{}{"error": "plugin route unavailable"}
 	}
-	if val == nil || goja.IsUndefined(val) {
-		return 200, map[string]interface{}{}
-	}
-	exported := val.Export()
 	if obj, ok := exported.(map[string]interface{}); ok {
 		if st, hasStatus := obj["status"]; hasStatus {
 			code := 200
@@ -751,6 +776,9 @@ func (rt *runtime) callRoute(ctx context.Context, e routeEntry, req map[string]i
 // close releases the VM. Callers must ensure no in-flight calls remain.
 func (rt *runtime) close() {
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
 	rt.vm = nil
+	rt.mu.Unlock()
+	if rt.guardVM != nil {
+		rt.guardVM.close()
+	}
 }

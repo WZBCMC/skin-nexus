@@ -250,28 +250,13 @@ func (s *Service) SetTexture(ctx context.Context, uid, pid int64, kind string, t
 	if kind != "skin" && kind != "cape" {
 		return PlayerView{}, errf(CodeTypeMismatch, "texture type must be skin or cape", nil)
 	}
-	if _, e := s.GetPlayer(ctx, uid, pid); e != nil {
-		return PlayerView{}, e
-	}
-	if tid != 0 {
-		// The closet IS the wearable set — one concept, as in blessing. Own
-		// uploads no longer wear on bare ownership: they get collected at upload
-		// (textures.autoCloset) and history was backfilled by migration 0022, so
-		// the only way an own upload is missing here is that its owner removed
-		// it, which is exactly the state that should refuse the wear.
-		inCloset, cerr := s.Store.InCloset(ctx, uid, tid)
-		if cerr != nil {
-			return PlayerView{}, errf(CodeInternal, "could not check the closet", cerr)
-		}
-		if !inCloset {
+	if err := s.Store.SetPlayerSlotFromCloset(ctx, pid, uid, kind, tid); err != nil {
+		if errors.Is(err, store.ErrForbidden) || errors.Is(err, store.ErrSlotTextureMissing) {
 			return PlayerView{}, errf(CodeNotOwned, "this texture is not in your closet", nil)
 		}
-		typ, err := s.Store.TextureType(ctx, tid)
-		if err != nil || typ != kind {
-			return PlayerView{}, errf(CodeTypeMismatch, "texture type does not match this operation", err)
+		if errors.Is(err, store.ErrSlotTypeMismatch) {
+			return PlayerView{}, errf(CodeTypeMismatch, "texture type does not match this operation", nil)
 		}
-	}
-	if err := s.Store.SetPlayerSlot(ctx, pid, uid, kind, tid); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return PlayerView{}, s.ownershipError()
 		}

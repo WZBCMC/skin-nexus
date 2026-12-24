@@ -53,6 +53,36 @@ func (g *Background) TryGo(task func(context.Context)) bool {
 	}
 }
 
+// TryGoPrepared reserves capacity before doing a synchronous write. The
+// worker may start immediately, but it cannot deliver until prepare commits.
+// No queue lock is held over I/O. A failed preparation releases the worker
+// without sending anything. Shutdown also cancels a pending preparation.
+func (g *Background) TryGoPrepared(ctx context.Context, prepare func(context.Context) error, task func(context.Context)) (bool, error) {
+	if g == nil {
+		g = embedded
+	}
+	ready := make(chan struct{})
+	var committed bool
+	if !g.TryGo(func(worker context.Context) {
+		<-ready
+		if committed {
+			task(worker)
+		}
+	}) {
+		return false, nil
+	}
+	defer close(ready)
+	write, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(g.ctx, cancel)
+	defer stop()
+	if err := prepare(write); err != nil {
+		return true, err
+	}
+	committed = true
+	return true, nil
+}
+
 func (g *Background) run(task func(context.Context)) {
 	for {
 		task(g.ctx)

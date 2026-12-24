@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -25,7 +26,51 @@ func runMaintenance(ctx context.Context, interval time.Duration, pass func(conte
 	}
 }
 
+// Server.Close cancels connections but does not join the handlers. Close
+// admission before waiting, including for requests already read off a socket.
+type requestGate struct {
+	next    http.Handler
+	mu      sync.Mutex
+	stopped bool
+	active  sync.WaitGroup
+}
+
+func (g *requestGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	g.mu.Lock()
+	if g.stopped {
+		g.mu.Unlock()
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	g.active.Add(1)
+	g.mu.Unlock()
+	defer g.active.Done()
+	g.next.ServeHTTP(w, r)
+}
+
+// A disconnected handler may still be completing a plugin swap. Arm the
+// shared deadline before joining handlers, so their detached work also sees
+// cancellation. OnceFunc joins cleanup even if the deadline started it.
+func drainAndStop(grace context.Context, s *http.Server, stop func()) error {
+	join := sync.OnceFunc(stop)
+	disarm := context.AfterFunc(grace, join)
+	defer disarm()
+	drain, cancel := context.WithTimeout(grace, 8*time.Second)
+	defer cancel()
+	err := drainHTTP(drain, s)
+	join()
+	return err
+}
+
 func drainHTTP(ctx context.Context, s *http.Server) error {
+	if g, ok := s.Handler.(*requestGate); ok {
+		defer func() {
+			g.mu.Lock()
+			g.stopped = true
+			g.mu.Unlock()
+			g.active.Wait()
+		}()
+	}
 	if err := s.Shutdown(ctx); err != nil {
 		_ = s.Close()
 		return err
@@ -45,7 +90,7 @@ func newHTTPServer(addr string, handler http.Handler) *http.Server {
 	})
 	return &http.Server{
 		Addr:              addr,
-		Handler:           bounded,
+		Handler:           &requestGate{next: bounded},
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       120 * time.Second,
 		WriteTimeout:      budget,

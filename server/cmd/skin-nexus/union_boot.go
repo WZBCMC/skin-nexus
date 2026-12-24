@@ -362,10 +362,7 @@ func newUnionStack(ctx context.Context, st *store.Mysql, cfg *config.Config, ver
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 
-		if err := st.SetUnionKV(ctx, "union_private_key", pemStr); err != nil {
-			return err
-		}
-		if err := st.SetUnionKV(ctx, "union_private_key_version", version); err != nil {
+		if err := st.SaveUnionSigningKey(ctx, pemStr, version); err != nil {
 			return err
 		}
 		unionAPI.SetPrivateKeyVersion(version) // keep self-description in step
@@ -374,8 +371,9 @@ func newUnionStack(ctx context.Context, st *store.Mysql, cfg *config.Config, ver
 	// Restore the persisted hub key BEFORE serving: without it every restart
 	// signed with the LOCAL fallback key until the first 10-15min rotation
 	// landed and cross-site clients rejected our profiles in that window.
-	if pemStr, ok, err := st.GetUnionKV(ctx, "union_private_key"); err == nil && ok && pemStr != "" {
-		kvVersion, _, _ := st.GetUnionKV(ctx, "union_private_key_version")
+	if pemStr, kvVersion, err := st.UnionSigningKey(ctx); err != nil {
+		audit("signer_key_restore_failed", map[string]any{"error": err.Error()})
+	} else if pemStr != "" {
 		if err := usigner.RestoreKey(pemStr, kvVersion); err != nil {
 			audit("signer_key_restore_failed", map[string]any{"error": err.Error()})
 		} else {

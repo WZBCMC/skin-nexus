@@ -86,6 +86,11 @@ func (rt *runtime) onEvent(call goja.FunctionCall) goja.Value {
 }
 
 func (rt *runtime) onGuard(call goja.FunctionCall) goja.Value {
+	// Dispatch reads the published set without the VM mutex. In particular
+	// a route cannot install a new callback into its own live request VM.
+	if rt.guardsSealed {
+		rt.throw(errors.New("guard registration requires the plugin entrypoint"))
+	}
 	if !rt.info.hasPermission(PermAuthGuards) {
 		rt.loadErr = errors.New("missing permission auth:guards")
 		return goja.Undefined()
@@ -127,7 +132,7 @@ func (rt *runtime) onGuard(call goja.FunctionCall) goja.Value {
 
 func (rt *runtime) wrapEvent(fn goja.Callable, d time.Duration) eventFn {
 	return func(ctx context.Context, p EventPayload) error {
-		_, err := rt.withTimeout(d, func() (goja.Value, error) {
+		_, err := rt.withContextTimeout(ctx, d, func() (goja.Value, error) {
 			return fn(goja.Undefined(), rt.vm.ToValue(payloadMap(p)))
 		})
 		if err != nil {
@@ -139,20 +144,29 @@ func (rt *runtime) wrapEvent(fn goja.Callable, d time.Duration) eventFn {
 
 func (rt *runtime) wrapGuard(fn goja.Callable, d time.Duration) guardFn {
 	return func(ctx context.Context, p EventPayload) (GuardDecision, error) {
-		val, err := rt.withTimeout(d, func() (goja.Value, error) {
-			return fn(goja.Undefined(), rt.vm.ToValue(payloadMap(p)))
+		var result any
+		_, err := rt.withContextTimeout(ctx, d, func() (goja.Value, error) {
+			guardCtx, cancel := context.WithTimeout(ctx, d)
+			defer cancel()
+			rt.routeCtx = guardCtx
+			defer func() { rt.routeCtx = nil }()
+			val, err := fn(goja.Undefined(), rt.vm.ToValue(payloadMap(p)))
+			if err == nil && val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
+				result = val.Export()
+			}
+			return nil, err
 		})
 		if err != nil {
 			rt.record(err)
 			return GuardDecision{Allow: false}, err
 		}
-		if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
+		if result == nil {
 			return GuardDecision{Allow: true}, nil
 		}
-		if b, ok := val.Export().(bool); ok {
+		if b, ok := result.(bool); ok {
 			return GuardDecision{Allow: b}, nil
 		}
-		obj, ok := val.Export().(map[string]any)
+		obj, ok := result.(map[string]any)
 		if !ok {
 			return GuardDecision{Allow: false, Message: "guard returned an invalid response"}, nil
 		}

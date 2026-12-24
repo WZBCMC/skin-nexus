@@ -181,3 +181,36 @@ func (m *Mysql) SetUnionKV(ctx context.Context, k, v string) error {
 	_, err = m.db.ExecContext(ctx, q, k, v)
 	return err
 }
+
+// SaveUnionSigningKey keeps the deployed KV names. Either both rows move
+// to the new generation or readers continue to see the previous pair.
+func (m *Mysql) SaveUnionSigningKey(ctx context.Context, material, version string) error {
+	q, err := m.db.Dialect().Upsert("union_kv", []string{"k", "v"}, []string{"k"}, []string{"v"})
+	if err != nil {
+		return err
+	}
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, q, "union_private_key", material); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, q, "union_private_key_version", version); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// A single statement also prevents mixing two committed generations at boot.
+// Legacy installations may have only a key and no version row.
+func (m *Mysql) UnionSigningKey(ctx context.Context) (string, string, error) {
+	var material, version sql.NullString
+	err := m.db.QueryRowContext(ctx, `SELECT k.v, v.v FROM union_kv k
+		LEFT JOIN union_kv v ON v.k = ? WHERE k.k = ?`, "union_private_key_version", "union_private_key").Scan(&material, &version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil
+	}
+	return material.String, version.String, err
+}

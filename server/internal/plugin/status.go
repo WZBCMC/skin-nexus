@@ -112,7 +112,6 @@ func (st *Status) addRuntime(rt *runtime) {
 		return
 	}
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
 	st.Hooks = map[string]int{
 		"profile":   len(rt.hooks.profile),
 		"texture":   len(rt.hooks.texture),
@@ -128,5 +127,16 @@ func (st *Status) addRuntime(rt *runtime) {
 	st.Logs = append([]string(nil), rt.logs...)
 	if st.LastError == "" && rt.lastErr != "" {
 		st.LastError = rt.lastErr
+	}
+	rt.mu.Unlock()
+	if g := rt.guardVM; g != nil {
+		g.mu.Lock()
+		st.Calls += g.calls
+		st.Errors += g.errors
+		st.Timeouts += g.timeouts
+		if st.LastError == "" {
+			st.LastError = g.lastErr
+		}
+		g.mu.Unlock()
 	}
 }

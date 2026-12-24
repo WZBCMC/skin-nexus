@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -131,7 +132,9 @@ func (m *Manager) InstallBundle(ctx context.Context, zipPath string, opts Instal
 			if retErr != nil {
 				msg = retErr.Error()
 			}
-			_ = txStore.UpdateInstallTx(context.WithoutCancel(ctx), txid, state, msg)
+			commit, cancel := m.workContext(ctx, 5*time.Second)
+			defer cancel()
+			_ = txStore.UpdateInstallTx(commit, txid, state, msg)
 		}()
 	}
 	tx := txID()
@@ -178,9 +181,22 @@ func (m *Manager) InstallBundle(ctx context.Context, zipPath string, opts Instal
 	}
 	target := filepath.Join(m.pluginDir(), info.Name)
 	backup := filepath.Join(m.stateDir(), "rollback", info.Name)
+	previous, err := m.currentOrigin(ctx, info.Name)
+	if err != nil {
+		return nil, err
+	}
 	hadTarget := false
 	if _, err := os.Stat(target); err == nil {
 		if err := os.RemoveAll(backup); err != nil {
+			return nil, err
+		}
+		// A sibling, outside both the package and its public assets. Write
+		// before moving the directory so a backup never precedes its origin.
+		data, err := json.Marshal(previous)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(backup+".json", data, 0600); err != nil {
 			return nil, err
 		}
 		if err := os.Rename(target, backup); err != nil {
@@ -199,10 +215,10 @@ func (m *Manager) InstallBundle(ctx context.Context, zipPath string, opts Instal
 	if !hadTarget {
 		backup = ""
 	}
-	if err := m.activateSwap(ctx, info.Name, root, target, backup, wasEnabled); err != nil {
+	incoming := bundleOrigin{Name: info.Name, Version: info.Version, Source: source, Trust: insp.Status, Signer: insp.KeyID, Checksum: insp.ZipSHA}
+	if err := m.activateSwap(ctx, info.Name, root, target, backup, wasEnabled, incoming, previous); err != nil {
 		return nil, err
 	}
-	m.setProvenance(ctx, info.Name, source, insp.Status, insp.KeyID, insp.ZipSHA)
 	st := m.statusOf(info.Name)
 	action := "plugin_install"
 	if wasEnabled {
@@ -236,25 +252,63 @@ func (m *Manager) statusOf(name string) *Status {
 	return &st
 }
 
+// Only the host writes rollback metadata. Never accept provenance supplied
+// inside an uploaded package. Old backups lack a record and carry no trust.
+type bundleOrigin struct {
+	Name, Version, Source, Trust, Signer, Checksum string
+}
+
+func (m *Manager) currentOrigin(ctx context.Context, name string) (bundleOrigin, error) {
+	m.mu.RLock()
+	inst := m.instances[name]
+	if inst != nil {
+		defer m.mu.RUnlock()
+		return bundleOrigin{name, inst.info.Version, inst.source, inst.trust, inst.signer, inst.checksum}, nil
+	}
+	m.mu.RUnlock()
+	if st := m.platformStore(); st != nil {
+		meta, ok, err := st.GetPluginMeta(ctx, name)
+		if err != nil {
+			return bundleOrigin{}, err
+		}
+		if ok {
+			return bundleOrigin{name, meta.Version, meta.Source, meta.Trust, meta.Signer, meta.Checksum}, nil
+		}
+	}
+	return bundleOrigin{Name: name, Source: "manual"}, nil
+}
+
 // Once the directory has moved, finish activation or restore the previous
 // copy even if the HTTP request disconnects. The caller still owns the
 // per-plugin change, so Close waits for both VMs and any recovery load.
-func (m *Manager) activateSwap(ctx context.Context, name, source, target, backup string, wasEnabled bool) error {
+func (m *Manager) activateSwap(ctx context.Context, name, source, target, backup string, wasEnabled bool, incoming, previous bundleOrigin) error {
 	m.stopRuntime(name)
-	load := func() error {
-		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	load := func(origin bundleOrigin, restoring bool) error {
+		loadCtx, cancel := m.workContext(ctx, 30*time.Second)
 		defer cancel()
 		inst, err := m.loadOne(loadCtx, name, wasEnabled)
 		if err != nil {
 			return err
 		}
-		if err := m.replaceInstance(name, inst); err != nil {
-			return err
+		if origin.Name != name || origin.Version != "" && origin.Version != inst.info.Version {
+			closeRuntimes(inst.rt, inst.jobRt)
+			return errors.New("plugin origin does not match backup")
 		}
-		m.persistMeta(loadCtx, inst)
-		return nil
+		inst.source, inst.trust, inst.signer, inst.checksum = origin.Source, origin.Trust, origin.Signer, origin.Checksum
+		// One upsert binds version and provenance before dispatch can use
+		// the new signer. On a write failure, restore the previous service
+		// even when the database still refuses writes.
+		saveErr := m.syncState(loadCtx, inst)
+		if saveErr != nil && !restoring {
+			closeRuntimes(inst.rt, inst.jobRt)
+			return saveErr
+		}
+		if err := m.replaceInstance(name, inst); err != nil {
+			return errors.Join(err, saveErr)
+		}
+		return saveErr
 	}
-	if err := load(); err != nil {
+	if err := load(incoming, false); err != nil {
 		activationErr := fmt.Errorf("plugin activation failed: %w", err)
 		// Return a failed candidate to staging (cleaned by InstallBundle)
 		// or its rollback slot (an operator can retry after fixing config).
@@ -268,7 +322,7 @@ func (m *Manager) activateSwap(ctx context.Context, name, source, target, backup
 		if err := os.Rename(backup, target); err != nil {
 			return errors.Join(activationErr, err)
 		}
-		return errors.Join(activationErr, load())
+		return errors.Join(activationErr, load(previous, true))
 	}
 	return nil
 }
@@ -286,6 +340,18 @@ func (m *Manager) Rollback(ctx context.Context, name string) error {
 	backup := filepath.Join(m.stateDir(), "rollback", name)
 	if _, err := os.Stat(backup); err != nil {
 		return ErrNoRollback
+	}
+	origin := bundleOrigin{Name: name, Source: "manual"}
+	if data, err := os.ReadFile(backup + ".json"); err == nil {
+		if err := json.Unmarshal(data, &origin); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	previous, err := m.currentOrigin(ctx, name)
+	if err != nil {
+		return err
 	}
 	wasEnabled := m.enabledBeforeSwap(ctx, name)
 	if err := ctx.Err(); err != nil {
@@ -311,9 +377,10 @@ func (m *Manager) Rollback(ctx context.Context, name string) error {
 		}
 		return err
 	}
-	if err := m.activateSwap(ctx, name, backup, target, trash, wasEnabled); err != nil {
+	if err := m.activateSwap(ctx, name, backup, target, trash, wasEnabled, origin, previous); err != nil {
 		return err
 	}
+	_ = os.Remove(backup + ".json")
 	m.audit(ctx, "plugin_rollback", map[string]any{"plugin": name})
 	return nil
 }

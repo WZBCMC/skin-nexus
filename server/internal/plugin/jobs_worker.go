@@ -1,8 +1,8 @@
 package plugin
 
 import (
-	"context"
 	"errors"
+	"log/slog"
 	"time"
 )
 
@@ -30,7 +30,7 @@ func (m *Manager) runOneJob(worker string) {
 	if m.ctx.Err() != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := m.workContext(m.ctx, 60*time.Second)
 	defer cancel()
 	// The lease must outlive the largest step budget (30s) plus DB/PNG work;
 	// a 30s lease let another worker reclaim and double-run a live step.
@@ -38,6 +38,9 @@ func (m *Manager) runOneJob(worker string) {
 	if err != nil || j == nil {
 		return
 	}
+	// A claim can race Disable's UPDATE, or a finishing step can requeue
+	// after that UPDATE. Recheck after releasing any VM/step locks.
+	defer m.parkIfDisabled(j.Plugin)
 	if j.Reclaims > 10 {
 		_ = m.cfg.Jobs.Fail(ctx, j.ID, worker, errors.New("job lease repeatedly lost"), j.MaxAttempts, j.MaxAttempts)
 		return
@@ -91,6 +94,31 @@ func (m *Manager) runOneJob(worker string) {
 	if err != nil || !ok {
 		// Lost lease or cancelled: do not overwrite a terminal state.
 		_ = m.cfg.Jobs.MarkCancelled(ctx, j.ID, worker)
+	}
+}
+
+func (m *Manager) parkIfDisabled(name string) {
+	m.mu.RLock()
+	inst := m.instances[name]
+	disabled := inst != nil && !inst.enabled
+	m.mu.RUnlock()
+	if !disabled {
+		return
+	}
+	finish, err := m.beginChange(m.ctx, name)
+	if err != nil {
+		return
+	}
+	defer finish()
+	m.mu.RLock()
+	inst = m.instances[name]
+	m.mu.RUnlock()
+	if inst != nil && !inst.enabled {
+		ctx, cancel := m.workContext(m.ctx, 5*time.Second)
+		defer cancel()
+		if err := m.cfg.Jobs.PausePlugin(ctx, name); err != nil {
+			slog.Warn("plugin: park jobs", "plugin", name, "error", err)
+		}
 	}
 }
 

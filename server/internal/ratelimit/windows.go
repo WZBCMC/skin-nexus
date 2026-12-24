@@ -2,6 +2,7 @@ package ratelimit
 
 import (
 	"crypto/sha256"
+	"strings"
 	"sync"
 	"time"
 )
@@ -32,7 +33,8 @@ type Windows struct {
 // from the ordinary short IP and account keys.
 func Key(key string) string {
 	if len(key) <= 128 && (len(key) == 0 || key[0] != 0) {
-		return key
+		// Even a tiny TrimSpace result can pin an entire request body.
+		return strings.Clone(key)
 	}
 	sum := sha256.Sum256([]byte(key))
 	return "\x00" + string(sum[:])

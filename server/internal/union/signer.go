@@ -51,6 +51,7 @@ type UnionSigner struct {
 	loops       sync.WaitGroup
 	stopped     bool
 	publishing  chan struct{} // keep installs and persistence ordered without blocking status readers
+	pendingPEM  string        // protected by publishing, only while persistence is outstanding
 	loopRunning bool
 	suspended   bool
 	day         time.Time // UTC day bucket of the change counter
@@ -220,10 +221,16 @@ func (s *UnionSigner) SetKey(pemStr, version string) error {
 // never consumes rotation budget; the distinct audit event keeps restarts
 // distinguishable from live key changes.
 func (s *UnionSigner) RestoreKey(pemStr, version string) error {
+	if !s.Enabled() {
+		return ErrDisabled
+	}
+	s.publishing <- struct{}{}
+	defer func() { <-s.publishing }()
 	sk, err := s.installKey(pemStr, version)
 	if err != nil {
 		return err
 	}
+	s.pendingPEM = ""
 	s.audit.call("union.signer.key.restored", map[string]any{"version": version, "fingerprint": sk.signer.KeyFingerprint()})
 	return nil
 }
@@ -250,10 +257,12 @@ func (s *UnionSigner) installKey(pemStr, version string) (*signingKey, error) {
 // failure is audited here so it is never silent even when the caller drops
 // the returned error.
 func (s *UnionSigner) persistKey(pemStr, version string) error {
+	s.pendingPEM = ""
 	if s.OnKeyPersist == nil {
 		return nil
 	}
 	if err := s.OnKeyPersist(pemStr, version); err != nil {
+		s.pendingPEM = pemStr
 		s.audit.call("union.signer.key.persist_failed", map[string]any{"version": version, "error": err.Error()})
 		return fmt.Errorf("union: persist signing key: %w", err)
 	}
@@ -411,6 +420,11 @@ func (s *UnionSigner) rotateOnce(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	if cur := s.cur.Load(); cur != nil && cur.signer.KeyFingerprint() == fp {
+		// The active generation, including its original version, is still
+		// authoritative. A retry is not a rotation and costs no change budget.
+		if s.pendingPEM != "" {
+			return false, s.persistKey(s.pendingPEM, cur.version)
+		}
 		return false, nil // switch only on fingerprint difference
 	}
 	now := s.now()

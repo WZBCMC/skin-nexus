@@ -113,6 +113,7 @@ type instance struct {
 	checksum     string // zip SHA-256
 	configSchema *ConfigSchema
 	config       *configState
+	loadFailed   bool          // no authoritative config snapshot to write back
 	jobSem       chan struct{} // one job step at a time per plugin
 }
 
@@ -127,14 +128,16 @@ type Manager struct {
 	extra       hookSet
 	extraRoutes []goRoute
 
-	events    chan eventItem
-	ctx       context.Context
-	cancel    context.CancelFunc
-	workers   sync.WaitGroup
-	changing  map[string]chan struct{}
-	closeOnce sync.Once
-	limits    *routeLimits
-	hostInfo  atomic.Pointer[HostInfo]
+	events     chan eventItem
+	ctx        context.Context
+	cancel     context.CancelFunc
+	workCtx    context.Context // claimed steps and committed changes drain until shutdown grace expires
+	cancelWork context.CancelFunc
+	workers    sync.WaitGroup
+	changing   map[string]chan struct{}
+	closeOnce  sync.Once
+	limits     *routeLimits
+	hostInfo   atomic.Pointer[HostInfo]
 
 	marketMu      sync.Mutex
 	marketCache   *MarketRegistry
@@ -161,14 +164,17 @@ var ErrPluginNotFound = errors.New("plugin: not found")
 func NewHost(cfg RuntimeConfig) *Manager {
 	cfg.withDefaults()
 	ctx, cancel := context.WithCancel(context.Background())
+	workCtx, cancelWork := context.WithCancel(context.Background())
 	m := &Manager{
-		cfg:       cfg,
-		instances: map[string]*instance{},
-		events:    make(chan eventItem, 256),
-		ctx:       ctx,
-		cancel:    cancel,
-		changing:  make(map[string]chan struct{}),
-		limits:    newRouteLimits(),
+		workCtx:    workCtx,
+		cancelWork: cancelWork,
+		cfg:        cfg,
+		instances:  map[string]*instance{},
+		events:     make(chan eventItem, 256),
+		ctx:        ctx,
+		cancel:     cancel,
+		changing:   make(map[string]chan struct{}),
+		limits:     newRouteLimits(),
 	}
 	m.workers.Go(m.eventWorker)
 	if cfg.Jobs != nil {
@@ -258,6 +264,7 @@ func (m *Manager) Load(dir string) error {
 		}
 		return err
 	}
+	var syncErr error
 	count := 0
 	for _, e := range entries {
 		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
@@ -275,13 +282,16 @@ func (m *Manager) Load(dir string) error {
 		func() {
 			defer finish()
 			// A broken plugin is reported in List and does not stop discovery.
-			inst, _ := m.loadOne(m.ctx, e.Name(), m.enabledOption(m.ctx, e.Name()))
+			inst, loadErr := m.loadOne(m.ctx, e.Name(), m.enabledOption(m.ctx, e.Name()))
+			inst.loadFailed = loadErr != nil
 			if err := m.replaceInstance(e.Name(), inst); err == nil {
-				m.persistMeta(m.ctx, inst)
+				if err := m.syncInstance(m.ctx, inst); err != nil {
+					syncErr = errors.Join(syncErr, fmt.Errorf("reconcile %s: %w", e.Name(), err))
+				}
 			}
 		}()
 	}
-	return nil
+	return syncErr
 }
 
 func (m *Manager) pluginDir() string {
@@ -326,8 +336,12 @@ func (m *Manager) prepareInstance(ctx context.Context, name string, info Info) (
 		}
 	}
 	if st := m.platformStore(); st != nil {
-		if meta, ok, err := st.GetPluginMeta(ctx, name); err == nil && ok {
-			inst.source, inst.trust, inst.signer, inst.checksum = meta.Source, meta.Trust, meta.Signer, meta.Checksum
+		if meta, ok, err := st.GetPluginMeta(ctx, name); err != nil {
+			return inst, err
+		} else if ok {
+			if meta.Version == info.Version {
+				inst.source, inst.trust, inst.signer, inst.checksum = meta.Source, meta.Trust, meta.Signer, meta.Checksum
+			}
 			if !meta.InstalledAt.IsZero() {
 				inst.installedAt = meta.InstalledAt
 			}
@@ -355,7 +369,7 @@ func (m *Manager) startInstance(ctx context.Context, inst *instance) error {
 	if st != nil && (inst.info.hasPermission(PermStoreKV) || inst.info.hasPermission(PermStoreDocs)) {
 		storeSvc = newStoreService(st, inst.info.Name, inst.info.Store, inst.info.hasPermission(PermStoreKV), inst.info.hasPermission(PermStoreDocs))
 	}
-	rt, err := newRuntime(inst.info, m.cfg.timeouts(), m.logSink, inst.config, storeSvc, m.HostInfo, m.accountService, m.cfg.Jobs)
+	rt, err := newRuntime(ctx, inst.info, m.cfg.timeouts(), m.logSink, inst.config, storeSvc, m.HostInfo, m.accountService, m.cfg.Jobs)
 	if err != nil {
 		return err
 	}
@@ -385,9 +399,36 @@ func (m *Manager) startInstance(ctx context.Context, inst *instance) error {
 			}
 		}
 	}
+	// A write from a JS route may synchronously call every plugin's guards.
+	// Keep those callbacks out of all VMs that can initiate such a write,
+	// including concurrent cross-plugin calls. A guard has no route identity.
+	if len(rt.hooks.guards) != 0 && (inst.info.hasPermission(PermPlayersWrite) || inst.info.hasPermission(PermEditTextures)) {
+		guards, err := newRuntime(ctx, inst.info, m.cfg.timeouts(), m.logSink, inst.config, storeSvc, m.HostInfo, nil, m.cfg.Jobs)
+		if err != nil {
+			rt.close()
+			return fmt.Errorf("guard VM: %w", err)
+		}
+		rt.guardVM = guards
+		// Never silently drop a registration or weaken its failure policy
+		// if an entrypoint registers handlers conditionally.
+		for kind, entries := range rt.hooks.guards {
+			isolated := guards.hooks.guards[kind]
+			if len(isolated) != len(entries) {
+				rt.close()
+				return fmt.Errorf("inconsistent guard registrations for %s", kind)
+			}
+			for i := range entries {
+				if entries[i].failClosed != isolated[i].failClosed || entries[i].timeout != isolated[i].timeout {
+					rt.close()
+					return fmt.Errorf("inconsistent guard policy for %s", kind)
+				}
+				entries[i].fn = isolated[i].fn
+			}
+		}
+	}
 	var jobRt *runtime
 	if m.cfg.Jobs != nil && inst.info.hasPermission(PermScheduleJobs) && len(inst.info.Jobs) > 0 {
-		jobRt, err = newRuntime(inst.info, m.cfg.timeouts(), m.logSink, inst.config, storeSvc, m.HostInfo, m.accountService, m.cfg.Jobs)
+		jobRt, err = newRuntime(ctx, inst.info, m.cfg.timeouts(), m.logSink, inst.config, storeSvc, m.HostInfo, m.accountService, m.cfg.Jobs)
 		if err != nil {
 			rt.close()
 			return err
@@ -403,13 +444,22 @@ func (m *Manager) startInstance(ctx context.Context, inst *instance) error {
 	return nil
 }
 
-func (m *Manager) persistMeta(ctx context.Context, current *instance) {
+func (m *Manager) persistMeta(ctx context.Context, current *instance) error {
 	m.mu.RLock()
 	inst := *current
 	m.mu.RUnlock()
 	st := m.platformStore()
 	if st == nil || inst.info.Name == "" {
-		return
+		return nil
+	}
+	// Never rebuild a stored row from a failed startup's empty defaults.
+	// On first discovery we still need a row for the config repair form.
+	if inst.loadFailed {
+		if _, ok, err := st.GetPluginMeta(ctx, inst.info.Name); err != nil {
+			return err
+		} else if ok {
+			return st.UpdatePluginState(ctx, inst.info.Name, inst.state, inst.lastErr)
+		}
 	}
 	manifest, _ := json.Marshal(inst.info.Manifest)
 	var cfg []byte
@@ -432,29 +482,47 @@ func (m *Manager) persistMeta(ctx context.Context, current *instance) {
 	if source == "" {
 		source = "manual"
 	}
-	if err := st.UpsertPluginMeta(ctx, PluginMetaRecord{
+	return st.UpsertPluginMeta(ctx, PluginMetaRecord{
 		Name: inst.info.Name, Version: inst.info.Version, HookAPI: inst.info.HookAPI,
 		Runtime: inst.info.Runtime, Manifest: manifest, Config: cfg,
 		SchemaVersion: inst.info.configSchemaVersion(), Source: source,
 		Trust: inst.trust, Signer: inst.signer, Checksum: inst.checksum,
 		State: state, LastError: inst.lastErr, InstalledAt: inst.installedAt, UpdatedAt: inst.updatedAt,
-	}); err != nil {
-		slog.Info("plugin: persist meta", "name", inst.info.Name, "error", err)
-	}
+	})
 }
 
-// setProvenance records how the current version arrived (market/upload/manual)
-// and its signature trust level, then mirrors it to plugin_meta.
-func (m *Manager) setProvenance(ctx context.Context, name, source, trust, signer, checksum string) {
-	m.mu.Lock()
-	inst := m.instances[name]
-	if inst != nil {
-		inst.source, inst.trust, inst.signer, inst.checksum = source, trust, signer, checksum
+// Committed work keeps audit identity but is independent of HTTP cancellation.
+// Shutdown cancels even a newly started recovery once its grace expires.
+func (m *Manager) workContext(parent context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), budget)
+	stop := context.AfterFunc(m.workCtx, cancel)
+	if m.workCtx.Err() != nil {
+		cancel()
 	}
-	m.mu.Unlock()
-	if inst != nil {
-		m.persistMeta(ctx, inst)
+	return ctx, func() { stop(); cancel() }
+}
+
+// Called under the per-plugin change lock, including startup and retries
+// of an already committed Enable/Disable.
+func (m *Manager) syncInstance(parent context.Context, inst *instance) error {
+	ctx, cancel := m.workContext(parent, 5*time.Second)
+	defer cancel()
+	return m.syncState(ctx, inst)
+}
+
+func (m *Manager) syncState(ctx context.Context, inst *instance) error {
+	var err error
+	if q := m.cfg.Jobs; q != nil {
+		if inst.enabled {
+			err = q.ResumePausedByPlugin(ctx, inst.info.Name)
+		} else {
+			err = q.PausePlugin(ctx, inst.info.Name)
+		}
+		if err != nil {
+			err = fmt.Errorf("sync plugin jobs %s: %w", inst.info.Name, err)
+		}
 	}
+	return errors.Join(err, m.persistMeta(ctx, inst))
 }
 
 // Changes to one plugin run in order. The registry lock must stay free
@@ -507,7 +575,7 @@ func (m *Manager) Enable(ctx context.Context, name string) error {
 	}
 	if inst.enabled {
 		m.mu.RUnlock()
-		return nil
+		return m.syncInstance(ctx, inst)
 	}
 	m.mu.RUnlock()
 	info, err := loadManifest(filepath.Join(m.pluginDir(), name), name)
@@ -528,12 +596,9 @@ func (m *Manager) Enable(ctx context.Context, name string) error {
 	if err := m.replaceInstance(name, next); err != nil {
 		return err
 	}
-	if m.cfg.Jobs != nil {
-		_ = m.cfg.Jobs.ResumePausedByPlugin(ctx, name)
-	}
+	err = m.syncInstance(ctx, next)
 	m.audit(ctx, "plugin_enable", map[string]any{"plugin": name, "version": info.Version, "permissions": info.Permissions})
-	m.persistMeta(ctx, next)
-	return nil
+	return err
 }
 
 // Disable removes a plugin from dispatch and closes its VM.
@@ -556,19 +621,16 @@ func (m *Manager) disable(ctx context.Context, name string) error {
 	}
 	if !inst.enabled {
 		m.mu.RUnlock()
-		return nil
+		return m.syncInstance(ctx, inst)
 	}
 	m.mu.RUnlock()
 	if err := m.setEnabledOption(ctx, name, false); err != nil {
 		return err
 	}
 	m.stopRuntime(name)
-	if m.cfg.Jobs != nil {
-		_ = m.cfg.Jobs.PausePlugin(ctx, name)
-	}
+	err := m.syncInstance(ctx, inst)
 	m.audit(ctx, "plugin_disable", map[string]any{"plugin": name, "version": inst.info.Version})
-	m.persistMeta(ctx, inst)
-	return nil
+	return err
 }
 
 // Reload re-reads a plugin's manifest and restarts its VM in place. The new
@@ -605,8 +667,7 @@ func (m *Manager) Reload(ctx context.Context, name string) error {
 		return err
 	}
 	m.audit(ctx, "plugin_reload", map[string]any{"plugin": name, "version": info.Version})
-	m.persistMeta(ctx, next)
-	return nil
+	return m.syncInstance(ctx, next)
 }
 
 // Persist the instance still visible to dispatch, including its original
@@ -622,8 +683,7 @@ func (m *Manager) changeFailed(ctx context.Context, inst *instance, health strin
 	inst.lastErr = msg
 	inst.updatedAt = time.Now()
 	m.mu.Unlock()
-	m.persistMeta(ctx, inst)
-	return err
+	return errors.Join(err, m.persistMeta(ctx, inst))
 }
 
 func closeRuntimes(rt, jobRt *runtime) {
@@ -665,7 +725,16 @@ func (m *Manager) replaceInstance(name string, next *instance) error {
 
 // Close stops the event worker and releases every VM.
 func (m *Manager) Close() error {
+	return m.Shutdown(context.Background())
+}
+
+// Shutdown stops admission immediately. At grace expiry, cancel outstanding
+// step/activation I/O and interrupt step JS. Always join before closing SQL.
+func (m *Manager) Shutdown(grace context.Context) error {
+	stop := context.AfterFunc(grace, m.cancelWork)
+	defer stop()
 	m.closeOnce.Do(func() {
+		defer m.cancelWork()
 		m.cancel()
 		m.workers.Wait()
 		// No new changes are admitted after cancellation. Let current swaps

@@ -237,12 +237,13 @@ func (rt *runtime) runJobStep(ctx context.Context, j *jobs.Job) (jobStepResult, 
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	val, err := rt.withTimeout(timeout, func() (goja.Value, error) {
+	val, err := rt.withContextTimeout(ctx, timeout, func() (goja.Value, error) {
 		// Identity/context are swapped under rt.mu so a second worker cannot
 		// clobber them while this step's VM is executing.
 		rt.jobID = j.ID
 		rt.jobUser = &SessionIdentity{ID: j.OwnerUID, Permission: 1}
 		rt.routeCtx = ctx
+		defer func() { rt.jobID = ""; rt.jobUser = nil; rt.routeCtx = nil }()
 		return reg.fn(goja.Undefined(), rt.vm.ToValue(map[string]any{
 			"jobId": j.ID, "attempt": j.Attempts + 1, "payload": payload,
 			"cursor": cursor,

@@ -886,9 +886,29 @@ func wrapPlayerCollision(err error) error {
 	return fmt.Errorf("%w: %v", ErrDuplicate, err)
 }
 
+var (
+	ErrSlotTextureMissing = errors.New("store: slot texture not found")
+	ErrSlotTypeMismatch   = errors.New("store: texture does not match slot")
+)
+
 // SetPlayerSlot updates only the requested slot so concurrent skin and cape
 // changes cannot overwrite each other. Owner zero is the admin path.
+// Direct store callers can bind their own uploads. Account handlers use
+// SetPlayerSlotFromCloset so removing an upload from the closet takes effect.
 func (m *Mysql) SetPlayerSlot(ctx context.Context, pid, owner int64, kind string, tid int64) error {
+	return m.setPlayerSlot(ctx, pid, owner, kind, tid, false)
+}
+
+// SetPlayerSlotFromCloset is the account path. Even the uploader must still
+// have the item collected. An explicit removal ends wearability.
+func (m *Mysql) SetPlayerSlotFromCloset(ctx context.Context, pid, owner int64, kind string, tid int64) error {
+	if owner <= 0 {
+		return ErrNotFound
+	}
+	return m.setPlayerSlot(ctx, pid, owner, kind, tid, true)
+}
+
+func (m *Mysql) setPlayerSlot(ctx context.Context, pid, owner int64, kind string, tid int64, requireCloset bool) error {
 	var col string
 	switch kind {
 	case "skin":
@@ -898,27 +918,58 @@ func (m *Mysql) SetPlayerSlot(ctx context.Context, pid, owner int64, kind string
 	default:
 		return errors.New("store: invalid texture slot")
 	}
-	where := " WHERE id=?"
-	args := []any{pid}
-	if owner != 0 {
-		where += " AND uid=?"
-		args = append(args, owner)
-	}
-	res, err := m.db.ExecContext(ctx, "UPDATE players SET "+col+"=?"+where, append([]any{nullableTID(tid)}, args...)...)
+	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	n, err := res.RowsAffected()
-	if err != nil || n != 0 {
-		return err
+	defer tx.Rollback()
+	// DeleteTexture takes this same row first. Its forced unbind touches
+	// players before the closet. SQLite uses BEGIN IMMEDIATE instead.
+	lock := tx.Engine().LockSQL()
+	var uploader int64
+	var public bool
+	var typ string
+	if tid != 0 {
+		err := tx.QueryRowContext(ctx, "SELECT uid, public, type FROM textures WHERE id=?"+lock, tid).Scan(&uploader, &public, &typ)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrSlotTextureMissing
+		}
+		if err != nil {
+			return err
+		}
 	}
-	// MySQL normally reports changed rows, so a no-op is also zero.
-	var exists int
-	err = m.db.QueryRowContext(ctx, "SELECT 1 FROM players"+where, args...).Scan(&exists)
-	if errors.Is(err, sql.ErrNoRows) {
+	var uid int64
+	err = tx.QueryRowContext(ctx, "SELECT uid FROM players WHERE id=?"+lock, pid).Scan(&uid)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && owner != 0 && uid != owner {
 		return ErrNotFound
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if tid != 0 {
+		if owner != 0 && (requireCloset || owner != uploader) {
+			if !public && owner != uploader {
+				return ErrForbidden
+			}
+			var one int
+			err := tx.QueryRowContext(ctx, "SELECT 1 FROM user_closet WHERE user_uid=? AND texture_tid=? LIMIT 1"+lock, owner, tid).Scan(&one)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrForbidden
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if typ != kind {
+			return ErrSlotTypeMismatch
+		}
+	}
+	// The locked row establishes existence and ownership even for a MySQL
+	// no-op (RowsAffected == 0). Explicit time also covers PostgreSQL/SQLite.
+	if _, err := tx.ExecContext(ctx, "UPDATE players SET "+col+"=?, updated_at=? WHERE id=?", nullableTID(tid), m.now(), pid); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SetPlayerTextures points a player at texture ids (0 = clear).

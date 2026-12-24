@@ -1,6 +1,7 @@
 package ygg
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -213,39 +214,42 @@ func (s *Service) SetTokenWindowsResolver(f func(ctx context.Context) TokenWindo
 // keyed by the REQUEST username. Same-username only — shared-IP users
 // (the shared-NAT use case!) are unaffected, unlike a per-IP window.
 type gapGuard struct {
-	mu        sync.Mutex
-	last      map[string]time.Time
-	nextSweep time.Time
+	mu    sync.Mutex
+	last  map[string]*list.Element
+	order list.List
 }
 
-// allow reports whether the key may proceed now; retryAfter is the wait.
-// Stale entries (older than gap*10 or 1h) are swept on write so the map
-// cannot grow unbounded (upstream's Cache entry TTLs at 3600s).
+type gapEntry struct {
+	key string
+	at  time.Time
+}
+
+// Expire at the live gap, in admission order. A full table of fresh names
+// displaces the oldest admission, never all signouts for unrelated users.
+// Rejected retries cannot extend a gap or move an entry to the back.
 func (g *gapGuard) allow(key string, now time.Time, gap time.Duration) (bool, time.Duration) {
 	key = ratelimit.Key(key)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.last == nil {
-		g.last = make(map[string]time.Time)
+		g.last = make(map[string]*list.Element)
 	}
-	if len(g.last) > 4096 && !now.Before(g.nextSweep) {
-		g.nextSweep = now.Add(time.Second)
-		for k, t := range g.last {
-			if now.Sub(t) > gap*10 || now.Sub(t) > time.Hour {
-				delete(g.last, k)
-			}
-		}
-	}
-	prev, ok := g.last[key]
-	if !ok && len(g.last) >= ratelimit.MaxKeys {
-		return false, time.Second
-	}
-	if ok {
-		if wait := gap - now.Sub(prev); wait > 0 {
+	if prev := g.last[key]; prev != nil {
+		if wait := gap - now.Sub(prev.Value.(gapEntry).at); wait > 0 {
 			return false, wait
 		}
+		g.order.Remove(prev)
+		delete(g.last, key)
 	}
-	g.last[key] = now
+	for first := g.order.Front(); first != nil; first = g.order.Front() {
+		entry := first.Value.(gapEntry)
+		if now.Sub(entry.at) < gap && len(g.last) < ratelimit.MaxKeys {
+			break
+		}
+		g.order.Remove(first)
+		delete(g.last, entry.key)
+	}
+	g.last[key] = g.order.PushBack(gapEntry{key, now})
 	return true, 0
 }
 

@@ -49,40 +49,57 @@ type DeleteResult struct {
 // must take database row locks only while already holding it — otherwise two
 // orders of acquisition become possible.
 func (m *Mysql) WithHashLock(ctx context.Context, hash string, fn func(context.Context) error) error {
+	// One acquisition budget covers the local queue, connection reservation,
+	// pool and advisory lock. The protected work retains the caller's ctx.
+	waitCtx, cancel := context.WithTimeoutCause(ctx, 5*time.Second, ErrBusy)
+	defer cancel()
+	waitError := func(err error) error {
+		if context.Cause(waitCtx) == ErrBusy {
+			return ErrBusy
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
 	// SQLite's write lock does not cover the file operations between SQL
 	// statements. Queue contenders here before reserving any DB connection.
 	done := make(chan struct{})
 	for {
-		if err := ctx.Err(); err != nil {
-			return err
+		if err := waitCtx.Err(); err != nil {
+			return waitError(err)
 		}
 		wait, loaded := m.hashLocks.LoadOrStore(hash, done)
 		if !loaded {
 			break
 		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-waitCtx.Done():
+			return waitError(waitCtx.Err())
 		case <-wait.(chan struct{}):
 		}
 	}
 	defer func() { m.hashLocks.Delete(hash); close(done) }()
 
-	acquire, release, supported := m.db.Dialect().SessionLock(5)
-	if !supported {
-		return fn(ctx)
-	}
 	if m.hashSlots != nil {
 		select {
 		case m.hashSlots <- struct{}{}:
 			defer func() { <-m.hashSlots }()
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-waitCtx.Done():
+			return waitError(waitCtx.Err())
 		}
 	}
-	conn, err := m.db.Conn(ctx)
+	acquire, release, supported := m.db.Dialect().SessionLock(0)
+	if !supported {
+		if err := waitCtx.Err(); err != nil {
+			return waitError(err)
+		}
+		cancel()
+		return fn(ctx)
+	}
+	conn, err := m.db.Conn(waitCtx)
 	if err != nil {
-		return fmt.Errorf("hash lock: %w", err)
+		return waitError(fmt.Errorf("hash lock: %w", err))
 	}
 	defer conn.Close()
 
@@ -90,19 +107,16 @@ func (m *Mysql) WithHashLock(ctx context.Context, hash string, fn func(context.C
 	// a content address well beyond any realistic collision set, and a
 	// collision would only cost an extra serialization.
 	name := "tex:" + hash[:min(len(hash), 32)]
-	// MySQL's GET_LOCK waits for its timeout argument and then answers 0;
-	// PostgreSQL has no timed advisory lock at all, only try-and-return-false.
-	// Waiting lives here so both engines give the caller the same contract: run
-	// the body when the lock is free, ErrBusy once the budget is spent.
-	const lockWait = 5 * time.Second
-	deadline := time.Now().Add(lockWait)
+	// Both engines try without blocking. Poll only within the remaining time.
 	for {
 		var got sql.NullInt64
 		// The lock statement runs on a pinned *sql.Conn, which is not the
 		// rewriting wrapper — bind the placeholder here or PostgreSQL never
 		// sees $1.
-		if err := conn.QueryRowContext(ctx, m.db.Bind(acquire), name).Scan(&got); err != nil {
-			return fmt.Errorf("hash lock %s: %w", name, err)
+		if err := conn.QueryRowContext(waitCtx, m.db.Bind(acquire), name).Scan(&got); err != nil {
+			// Cancellation can race a successful acquire on the server.
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			return waitError(fmt.Errorf("hash lock %s: %w", name, err))
 		}
 		if !got.Valid {
 			return fmt.Errorf("hash lock %s: not granted", name)
@@ -110,12 +124,9 @@ func (m *Mysql) WithHashLock(ctx context.Context, hash string, fn func(context.C
 		if got.Int64 == 1 {
 			break
 		}
-		if time.Now().After(deadline) {
-			return ErrBusy
-		}
 		select {
-		case <-ctx.Done():
-			return fmt.Errorf("hash lock %s: %w", name, ctx.Err())
+		case <-waitCtx.Done():
+			return waitError(waitCtx.Err())
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
@@ -130,6 +141,10 @@ func (m *Mysql) WithHashLock(ctx context.Context, hash string, fn func(context.C
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
 	}()
+	if err := waitCtx.Err(); err != nil {
+		return waitError(err)
+	}
+	cancel()
 	return fn(ctx)
 }
 
@@ -183,7 +198,7 @@ func (m *Mysql) DeleteTexture(ctx context.Context, tid, ownerUID, actorUID int64
 	if !refs.Empty() && !force {
 		return out, ErrTextureInUse
 	}
-	if err := unbindTexture(ctx, tx, tid); err != nil {
+	if err := unbindTexture(ctx, tx, tid, m.now()); err != nil {
 		return out, err
 	}
 
@@ -246,10 +261,17 @@ func textureRefs(ctx context.Context, tx *dbx.Tx, tid int64) (TextureRefs, error
 
 // unbindTexture clears every reference to a texture. Characters fall back to
 // the built-in skin, which is what a NULL tid already means everywhere else.
-func unbindTexture(ctx context.Context, tx *dbx.Tx, tid int64) error {
+func unbindTexture(ctx context.Context, tx *dbx.Tx, tid int64, now time.Time) error {
+	// Match the slot writer's lock order: texture, players, then closet.
+	for _, q := range []string{
+		"UPDATE players SET tid_skin = NULL, updated_at = ? WHERE tid_skin = ?",
+		"UPDATE players SET tid_cape = NULL, updated_at = ? WHERE tid_cape = ?",
+	} {
+		if _, err := tx.ExecContext(ctx, q, now, tid); err != nil {
+			return fmt.Errorf("texture unbind: %w", err)
+		}
+	}
 	stmts := []string{
-		`UPDATE players SET tid_skin = NULL WHERE tid_skin = ?`,
-		`UPDATE players SET tid_cape = NULL WHERE tid_cape = ?`,
 		`UPDATE users SET avatar_tid = NULL WHERE avatar_tid = ?`,
 		`DELETE FROM user_closet WHERE texture_tid = ?`,
 	}

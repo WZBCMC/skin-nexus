@@ -168,25 +168,13 @@ func (b *Backend) handleAdminPlayerTextures(w http.ResponseWriter, r *http.Reque
 		writeErrCode(w, http.StatusBadRequest, "type must be skin or cape", i18n.MsgInvalidValue)
 		return
 	}
-	if req.TextureID != 0 {
-		// Existence check doubles as the type check: a cape file mounted in the
-		// skin slot is served to the launcher as a skin, which is a broken
-		// avatar rather than a curation choice. Admins may assign ANY existing
-		// texture (ownership is a user-path rule) — the slot still has to match.
-		typ, err := b.Store.TextureType(r.Context(), req.TextureID)
-		if errors.Is(err, store.ErrNotFound) {
-			writeErrCode(w, http.StatusNotFound, "texture not found", i18n.MsgTextureNotFound)
-			return
-		} else if err != nil {
-			writeErrCode(w, http.StatusInternalServerError, "db error", i18n.MsgInternal)
-			return
-		}
-		if typ != req.Type {
-			writeErrCode(w, http.StatusUnprocessableEntity, "texture type does not match this slot", account.CodeTypeMismatch)
-			return
-		}
-	}
-	if err := b.Store.SetPlayerSlot(r.Context(), pid, 0, req.Type, req.TextureID); errors.Is(err, store.ErrNotFound) {
+	if err := b.Store.SetPlayerSlot(r.Context(), pid, 0, req.Type, req.TextureID); errors.Is(err, store.ErrSlotTextureMissing) {
+		writeErrCode(w, http.StatusNotFound, "texture not found", i18n.MsgTextureNotFound)
+		return
+	} else if errors.Is(err, store.ErrSlotTypeMismatch) {
+		writeErrCode(w, http.StatusUnprocessableEntity, "texture type does not match this slot", account.CodeTypeMismatch)
+		return
+	} else if errors.Is(err, store.ErrNotFound) {
 		writeErrCode(w, http.StatusNotFound, "player not found", account.CodeNotFound)
 		return
 	} else if err != nil {

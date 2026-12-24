@@ -37,6 +37,7 @@ type Signer interface {
 type LocalSigner struct {
 	pending   singleflight.Group
 	key       *rsa.PrivateKey
+	sign      func(string) (string, error)
 	publicPEM string
 	fp        string
 }
@@ -91,6 +92,7 @@ func NewSignerFromKey(key *rsa.PrivateKey) (*LocalSigner, error) {
 	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
 	return &LocalSigner{
 		key:       key,
+		sign:      func(value string) (string, error) { return signValue(key, value) },
 		publicPEM: string(pubPEM),
 		fp:        fingerprint(der),
 	}, nil
@@ -106,9 +108,9 @@ func (s *LocalSigner) SignValue(value string) (string, error) {
 	return sig.(string), nil
 }
 
-func (s *LocalSigner) sign(value string) (string, error) {
+func signValue(key *rsa.PrivateKey, value string) (string, error) {
 	digest := sha1.Sum([]byte(value))
-	sig, err := rsa.SignPKCS1v15(rand.Reader, s.key, crypto.SHA1, digest[:])
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA1, digest[:])
 	if err != nil {
 		return "", err
 	}

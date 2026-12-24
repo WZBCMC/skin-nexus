@@ -1169,25 +1169,25 @@ func main() {
 	}
 	signal.Stop(stop)
 
-	// Requests can still submit work and call plugins until Shutdown drains
-	// them. Let independent queues use the same remaining grace period.
+	// One 9s grace, up to 8s for HTTP. On expiry the queues, plugin jobs
+	// and activation recovery receive cancellation. This is a drain budget,
+	// not a hard process kill: join in-flight cleanup before closing SQL.
 	grace, finish := context.WithTimeout(context.Background(), 9*time.Second)
 	defer finish()
-	drain, cancel := context.WithTimeout(grace, 8*time.Second)
-	if err := drainHTTP(drain, srv); err != nil {
+	if err := drainAndStop(grace, srv, func() {
+		stopMaintenance()
+		unionCancel()
+		var shutdown sync.WaitGroup
+		for _, queue := range []*jobs.Background{backend.MailTasks, backend.UnionTasks, indexNow.Tasks} {
+			shutdown.Go(func() { queue.Shutdown(grace) })
+		}
+		shutdown.Go(ustack.wait)
+		shutdown.Go(func() { _ = pluginHost.Shutdown(grace) })
+		maintenance.Wait()
+		shutdown.Wait()
+	}); err != nil {
 		slog.Warn("forced HTTP close", "error", err)
 	}
-	cancel()
-	stopMaintenance()
-	unionCancel()
-	var shutdown sync.WaitGroup
-	for _, queue := range []*jobs.Background{backend.MailTasks, backend.UnionTasks, indexNow.Tasks} {
-		shutdown.Go(func() { queue.Shutdown(grace) })
-	}
-	shutdown.Go(ustack.wait)
-	shutdown.Go(func() { _ = pluginHost.Close() })
-	maintenance.Wait()
-	shutdown.Wait()
 	if listenErr != nil && !errors.Is(listenErr, http.ErrServerClosed) {
 		logx.Fatal("server: listen failed", "addr", addr, "error", listenErr)
 	}
