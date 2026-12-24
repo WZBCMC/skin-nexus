@@ -512,18 +512,18 @@ func (m *Manager) Enable(ctx context.Context, name string) error {
 	m.mu.RUnlock()
 	info, err := loadManifest(filepath.Join(m.pluginDir(), name), name)
 	if err != nil {
-		return m.changeFailed(ctx, inst, err)
+		return m.changeFailed(ctx, inst, "error", err)
 	}
 	next, prepErr := m.prepareInstance(ctx, name, info)
 	if prepErr != nil {
-		return m.changeFailed(ctx, inst, prepErr)
+		return m.changeFailed(ctx, inst, "error", prepErr)
 	}
 	if err := m.startInstance(ctx, next); err != nil {
-		return m.changeFailed(ctx, inst, err)
+		return m.changeFailed(ctx, inst, "error", err)
 	}
 	if err := m.setEnabledOption(ctx, name, true); err != nil {
 		closeRuntimes(next.rt, next.jobRt)
-		return m.changeFailed(ctx, inst, err)
+		return m.changeFailed(ctx, inst, "error", err)
 	}
 	if err := m.replaceInstance(name, next); err != nil {
 		return err
@@ -590,15 +590,15 @@ func (m *Manager) Reload(ctx context.Context, name string) error {
 	m.mu.RUnlock()
 	info, err := loadManifest(filepath.Join(m.pluginDir(), name), name)
 	if err != nil {
-		return m.changeFailed(ctx, old, err)
+		return m.changeFailed(ctx, old, "degraded", err)
 	}
 	next, prepErr := m.prepareInstance(ctx, name, info)
 	if prepErr != nil {
-		return m.changeFailed(ctx, old, prepErr)
+		return m.changeFailed(ctx, old, "degraded", prepErr)
 	}
 	if wasEnabled {
 		if err := m.startInstance(ctx, next); err != nil {
-			return m.changeFailed(ctx, old, err)
+			return m.changeFailed(ctx, old, "degraded", err)
 		}
 	}
 	if err := m.replaceInstance(name, next); err != nil {
@@ -610,15 +610,15 @@ func (m *Manager) Reload(ctx context.Context, name string) error {
 }
 
 // Persist the instance still visible to dispatch, including its original
-// version and configuration. A running VM can continue serving degraded.
-func (m *Manager) changeFailed(ctx context.Context, inst *instance, err error) error {
+// version and configuration. Reload preserves the prior state (including
+// disabled) and degrades health. Enable has no running fallback.
+func (m *Manager) changeFailed(ctx context.Context, inst *instance, health string, err error) error {
 	msg := err.Error()
 	m.mu.Lock()
-	if inst.enabled {
-		inst.health = "degraded"
-	} else {
-		inst.state, inst.health = "error", "error"
+	if health == "error" {
+		inst.state = "error"
 	}
+	inst.health = health
 	inst.lastErr = msg
 	inst.updatedAt = time.Now()
 	m.mu.Unlock()

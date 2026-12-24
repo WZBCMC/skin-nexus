@@ -199,7 +199,7 @@ func (m *Manager) InstallBundle(ctx context.Context, zipPath string, opts Instal
 	if !hadTarget {
 		backup = ""
 	}
-	if err := m.activateSwap(ctx, info.Name, target, backup, wasEnabled); err != nil {
+	if err := m.activateSwap(ctx, info.Name, root, target, backup, wasEnabled); err != nil {
 		return nil, err
 	}
 	m.setProvenance(ctx, info.Name, source, insp.Status, insp.KeyID, insp.ZipSHA)
@@ -239,7 +239,7 @@ func (m *Manager) statusOf(name string) *Status {
 // Once the directory has moved, finish activation or restore the previous
 // copy even if the HTTP request disconnects. The caller still owns the
 // per-plugin change, so Close waits for both VMs and any recovery load.
-func (m *Manager) activateSwap(ctx context.Context, name, target, backup string, wasEnabled bool) error {
+func (m *Manager) activateSwap(ctx context.Context, name, source, target, backup string, wasEnabled bool) error {
 	m.stopRuntime(name)
 	load := func() error {
 		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -256,9 +256,14 @@ func (m *Manager) activateSwap(ctx context.Context, name, target, backup string,
 	}
 	if err := load(); err != nil {
 		activationErr := fmt.Errorf("plugin activation failed: %w", err)
-		if err := os.RemoveAll(target); err != nil || backup == "" {
-			m.removeInstance(name)
+		// Return a failed candidate to staging (cleaned by InstallBundle)
+		// or its rollback slot (an operator can retry after fixing config).
+		if err := os.Rename(target, source); err != nil {
 			return errors.Join(activationErr, err)
+		}
+		if backup == "" {
+			m.removeInstance(name)
+			return activationErr
 		}
 		if err := os.Rename(backup, target); err != nil {
 			return errors.Join(activationErr, err)
@@ -306,7 +311,7 @@ func (m *Manager) Rollback(ctx context.Context, name string) error {
 		}
 		return err
 	}
-	if err := m.activateSwap(ctx, name, target, trash, wasEnabled); err != nil {
+	if err := m.activateSwap(ctx, name, backup, target, trash, wasEnabled); err != nil {
 		return err
 	}
 	m.audit(ctx, "plugin_rollback", map[string]any{"plugin": name})
