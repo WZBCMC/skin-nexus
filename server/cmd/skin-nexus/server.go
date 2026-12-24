@@ -6,12 +6,7 @@ import (
 	"time"
 )
 
-// newHTTPServer builds the public listener with connection deadlines.
-// http.ListenAndServe's zero-value server has no timeouts: a slow client can
-// hold a header/body read open indefinitely and exhaust fds/goroutines
-// (2026-10-25 load-audit finding). Read/Write deadlines are generous because
-// texture uploads run over shared campus NAT links; header/idle deadlines
-// carry the slowloris protection.
+// The process owns the ticker. Bound every pass and interrupt active SQL on stop.
 func runMaintenance(ctx context.Context, interval time.Duration, pass func(context.Context)) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -38,6 +33,8 @@ func drainHTTP(ctx context.Context, s *http.Server) error {
 	return nil
 }
 
+// Keep a generous upload window for shared campus networks, with tighter
+// header and keep-alive deadlines for idle connections.
 func newHTTPServer(addr string, handler http.Handler) *http.Server {
 	const budget = 300 * time.Second
 	// A socket write deadline alone does not cancel SQL and upstream calls.

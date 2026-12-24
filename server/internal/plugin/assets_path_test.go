@@ -1,12 +1,43 @@
 package plugin
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestInjectedAssetRevalidatesWhenThemeChanges(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "ui"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "ui", "page.html"), []byte("<html><head></head></html>"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{instances: map[string]*instance{"demo": {enabled: true, info: Info{Manifest: Manifest{UI: &UISpec{Assets: "ui/"}}, Dir: root}}}}
+	fragment := "<style>old</style>"
+	h := m.AssetHandler(func(context.Context) string { return fragment })
+	read := func(tag string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "/plugin-assets/demo/page.html", nil)
+		r.Header.Set("If-None-Match", tag)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	first := read("")
+	tag := first.Header().Get("ETag")
+	if tag == "" || first.Code != 200 || read(tag).Code != 304 {
+		t.Fatal("unchanged injected asset")
+	}
+	fragment = "<style>new</style>"
+	if w := read(tag); w.Code != 200 || w.Header().Get("ETag") == tag || !strings.Contains(w.Body.String(), fragment) {
+		t.Fatal("stale theme")
+	}
+}
 
 func TestAssetRootBoundaries(t *testing.T) {
 	root := t.TempDir()

@@ -76,11 +76,13 @@ func (w *gzipWriter) WriteHeader(code int) {
 	w.status = code
 	// Do not label empty/redirect responses as gzip: 304 has no body and a
 	// 204 must not carry Content-Encoding.
-	if code >= 200 && code < 300 && code != http.StatusNoContent && code != http.StatusNotModified {
+	if code >= 200 && code < 300 && code != http.StatusNoContent && code != http.StatusPartialContent && w.Header().Get("Content-Encoding") == "" && !strings.HasPrefix(w.Header().Get("Content-Type"), "image/png") {
 		w.gzip = true
 		w.Header().Set("Content-Encoding", "gzip")
 		w.Header().Del("Content-Length")
-		w.Header().Del("ETag") // compressed bytes differ from the identity variant
+		if !strings.HasPrefix(w.Header().Get("ETag"), "W/") {
+			w.Header().Del("ETag")
+		}
 		w.zw = gzip.NewWriter(w.ResponseWriter)
 	}
 	w.ResponseWriter.WriteHeader(code)

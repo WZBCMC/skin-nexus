@@ -22,6 +22,10 @@ import (
 // key. An individual legacy sheet can expand to tens of MiB before rendering.
 var renderSlots = make(chan struct{}, min(runtime.GOMAXPROCS(0), 4))
 
+// Cap the distinct cold keys waiting for a renderer. Identical requests
+// join the existing flight without consuming another slot.
+var renderAdmission = make(chan struct{}, cap(renderSlots)+32)
+
 type renderSpec struct {
 	kind, hash            string
 	size                  int
@@ -73,26 +77,35 @@ func (c *renderCache) store(p *renderedPNG) {
 
 // Visibility, cookies and plugin redirects are checked by the caller on
 // every request. A cache hit must still observe deletion of the source file.
+func (d *avatarDeps) existingRender(hash string, p *renderedPNG) (*renderedPNG, error) {
+	if hash != "" {
+		f, err := d.ts.Open(hash)
+		if err != nil {
+			return nil, err
+		}
+		f.Close()
+	}
+	return p, nil
+}
+
 func (d *avatarDeps) renderPNG(ctx context.Context, s renderSpec) (*renderedPNG, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	key := fmt.Sprintf("%s/%s/%s/%d/%t/%t/%t", avatargen.RenderVersion, s.kind, s.hash, s.size, s.slim, s.threeD, s.private)
 	if hit := d.renders.lookup(key); hit != nil {
-		if s.hash != "" {
-			f, err := d.ts.Open(s.hash)
-			if err != nil {
-				return nil, err
-			}
-			f.Close()
-		}
-		return hit, nil
+		return d.existingRender(s.hash, hit)
 	}
 	ch := d.renders.group.DoChan(key, func() (any, error) {
 		if hit := d.renders.lookup(key); hit != nil {
-			return hit, nil
+			return d.existingRender(s.hash, hit)
 		}
-		// One disconnected waiter cannot cancel the work for all other waiters.
+		select {
+		case renderAdmission <- struct{}{}:
+			defer func() { <-renderAdmission }()
+		default:
+			return nil, context.DeadlineExceeded
+		}
 		select {
 		case renderSlots <- struct{}{}:
 			defer func() { <-renderSlots }()

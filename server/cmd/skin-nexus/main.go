@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"mime"
@@ -1344,9 +1345,42 @@ func isKnownSPAPath(p string, uiPath func(string) bool) bool {
 	return strings.HasPrefix(p, "user/")
 }
 
+// Validate the decoded URL before translating slashes. A single rooted
+// open supplies both the metadata and the bytes, even during a deployment.
+func serveSPAAsset(w http.ResponseWriter, r *http.Request, dir, p string) bool {
+	if p == "index.html" || !fs.ValidPath(p) || strings.ContainsAny(p, "\\:") || staticPathIn(dir, p) == "" {
+		return false
+	}
+	for part := range strings.SplitSeq(p, "/") {
+		if strings.HasPrefix(part, ".") {
+			return false
+		}
+	}
+	f, err := os.OpenInRoot(dir, filepath.FromSlash(p))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	cache := "no-cache"
+	switch {
+	case strings.HasPrefix(p, "assets/") && hashedAsset(path.Base(p)):
+		cache = "public, max-age=31536000, immutable"
+	case p == "favicon.svg" || p == "favicon.ico" || p == "manifest.webmanifest":
+		cache = "public, max-age=86400"
+	}
+	w.Header().Set("Cache-Control", cache)
+	// A metadata validator is weak and can also validate the gzip variant.
+	w.Header().Set("ETag", fmt.Sprintf(`W/"%x-%x"`, st.ModTime().UnixNano(), st.Size()))
+	http.ServeContent(w, r, path.Base(p), st.ModTime(), f)
+	return true
+}
+
 func spaHandler(dir string, seoEng *seo.Engine, appearEng *appearance.Engine, siteName string, landing func(*http.Request) landingData, loggedIn func(*http.Request) bool, skinlib skinlibLister, uiPath func(string) bool) http.Handler {
 	if st, err := os.Stat(dir); err == nil && st.IsDir() {
-		fs := http.FileServer(http.Dir(dir))
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			persistLang(w, r)
 			p := strings.TrimPrefix(r.URL.Path, "/")
@@ -1356,79 +1390,66 @@ func spaHandler(dir string, seoEng *seo.Engine, appearEng *appearance.Engine, si
 				// The landing hero varies by session (login CTA, unread badge);
 				// a shared cache must not hand one visitor another's state.
 				w.Header().Set("Cache-Control", "private")
-				w.Header().Set("Vary", "Cookie")
+				w.Header().Add("Vary", "Cookie")
+				w.Header().Add("Vary", "Accept-Language")
 				_, _ = w.Write([]byte(html))
 				return
 			}
-			inject := !strings.HasPrefix(p, "api/")
-			if inject {
-				// Read-only probe, but an escaping path would still reveal which
-				// files exist outside dir, so contain it before statting. Join
-				// already cleans ".." segments; the prefix check catches the rest.
-				// dir itself has to be cleaned too: with a relative config like
-				// "web/dist" on Windows, Join produces "web\dist\…" while the
-				// raw prefix is "web/dist/", so no asset ever matched and the
-				// whole SPA 404'd on a Windows-hosted site.
-				if full := staticPathIn(dir, p); full != "" {
-					if fi, err := os.Stat(full); err == nil && !fi.IsDir() && p != "index.html" {
-						inject = false // real asset file
-					}
-				}
+			if strings.HasPrefix(p, "api/") {
+				http.NotFound(w, r)
+				return
+			}
+			if serveSPAAsset(w, r, dir, p) {
+				return
 			}
 			// Unknown SPA paths get a real 404 (2026-10-27 逻辑修复：软 404 —
 			// 任何未知 URL 都曾 200 返回登录卡，爬虫把它们当内容页收进索引).
 			// Known shell routes: auth flows, device verification, the public
 			// skinlib list and the /user/* launcher-deep-link family.
-			if inject && !isKnownSPAPath(p, uiPath) {
+			if !isKnownSPAPath(p, uiPath) {
 				writeTexNotFound(r.Context(), w, siteName, appearEng, webi18n.ResolveLang(r), "notfound.titlePage", "notfound.page")
 				return
 			}
-			if inject {
-				raw, err := os.ReadFile(dir + "/index.html")
-				if err != nil {
-					http.Error(w, "index missing", http.StatusInternalServerError)
-					return
-				}
-				html := string(raw)
-				meta := pageMetaFor(p)
-				meta.Copy = seoCopyFor(webi18n.ResolveLang(r))
-				// The library list is the one SPA route that is public content a
-				// crawler is asked to index, so its first page ships in the HTML:
-				// Bing says critical content must not live behind client-side
-				// rendering, and AI crawlers do not run JavaScript at all.
-				if strings.TrimRight(p, "/") == "skinlib" {
-					// The list is for crawlers and cold anonymous loads. A signed-in
-					// viewer boots the interactive app, so the shell must not also
-					// ship them the crawler list first — that swap is the double
-					// render (index.html's "swap is the first paint" only holds when
-					// JS beats the first paint; under latency it does not).
-					signedIn := loggedIn != nil && loggedIn(r)
-					if !signedIn {
-						if block, pm, ok := prerenderSkinlib(r.Context(), r, skinlib, siteName); ok {
-							html = injectAppContent(html, block)
-							meta = pm
-						}
-					}
-				}
-				html = seoEng.RenderHeadWith(r.Context(), html, meta)
-				html = appearEng.Render(r.Context(), html)
-				w.Header().Set("Content-Type", "text/html; charset=utf-8")
-				w.Header().Set("Cache-Control", "no-cache")
-				_, _ = w.Write([]byte(html))
+			index, err := os.OpenInRoot(dir, "index.html")
+			if err != nil {
+				http.Error(w, "index missing", http.StatusInternalServerError)
 				return
 			}
-			// Vite emits content-hashed chunks; those are safe to cache for a
-			// year. Fixed-name files (viewer.js) must revalidate.
-			if strings.HasPrefix(p, "assets/") {
-				if hashedAsset(path.Base(p)) {
-					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-				} else {
-					w.Header().Set("Cache-Control", "no-cache")
-				}
-			} else if p == "favicon.svg" || p == "favicon.ico" || p == "manifest.webmanifest" {
-				w.Header().Set("Cache-Control", "public, max-age=86400")
+			const maxShellBytes = 8 << 20
+			raw, err := io.ReadAll(io.LimitReader(index, maxShellBytes+1))
+			index.Close()
+			if err != nil || len(raw) > maxShellBytes {
+				http.Error(w, "index missing", http.StatusInternalServerError)
+				return
 			}
-			fs.ServeHTTP(w, r)
+			html := string(raw)
+			meta := pageMetaFor(p)
+			meta.Copy = seoCopyFor(webi18n.ResolveLang(r))
+			// The library list is the one SPA route that is public content a
+			// crawler is asked to index, so its first page ships in the HTML:
+			// Bing says critical content must not live behind client-side
+			// rendering, and AI crawlers do not run JavaScript at all.
+			if strings.TrimRight(p, "/") == "skinlib" {
+				// The list is for crawlers and cold anonymous loads. A signed-in
+				// viewer boots the interactive app, so the shell must not also
+				// ship them the crawler list first — that swap is the double
+				// render (index.html's "swap is the first paint" only holds when
+				// JS beats the first paint; under latency it does not).
+				signedIn := loggedIn != nil && loggedIn(r)
+				if !signedIn {
+					if block, pm, ok := prerenderSkinlib(r.Context(), r, skinlib, siteName); ok {
+						html = injectAppContent(html, block)
+						meta = pm
+					}
+				}
+			}
+			html = seoEng.RenderHeadWith(r.Context(), html, meta)
+			html = appearEng.Render(r.Context(), html)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Add("Vary", "Cookie")
+			w.Header().Add("Vary", "Accept-Language")
+			_, _ = w.Write([]byte(html))
 		})
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

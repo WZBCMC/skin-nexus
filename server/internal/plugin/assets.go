@@ -2,13 +2,14 @@ package plugin
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"io"
 	"io/fs"
 	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -152,8 +153,9 @@ func (m *Manager) AssetHandler(theme ThemeHead) http.Handler {
 			data, err := io.ReadAll(io.LimitReader(f, maxInjectBytes+1))
 			if err == nil && len(data) <= maxInjectBytes {
 				if out, done := injectHead(string(data), frag); done {
-					w.Header().Set("Content-Length", strconv.Itoa(len(out)))
-					_, _ = w.Write([]byte(out))
+					// The active theme can change without touching the HTML file.
+					w.Header().Set("ETag", fmt.Sprintf(`W/"%x"`, sha256.Sum256([]byte(out))))
+					http.ServeContent(w, r, "", time.Time{}, strings.NewReader(out))
 					return
 				}
 			}
@@ -163,7 +165,8 @@ func (m *Manager) AssetHandler(theme ThemeHead) http.Handler {
 				return
 			}
 		}
-		http.ServeContent(w, r, filepath.Base(nameOnDisk), time.Time{}, io.NewSectionReader(f, 0, st.Size()))
+		w.Header().Set("ETag", fmt.Sprintf(`W/"%x-%x"`, st.ModTime().UnixNano(), st.Size()))
+		http.ServeContent(w, r, filepath.Base(nameOnDisk), st.ModTime(), io.NewSectionReader(f, 0, st.Size()))
 	})
 }
 
