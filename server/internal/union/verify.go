@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"skin-nexus/server/internal/metrics"
 )
 
@@ -46,9 +48,11 @@ type Verifier struct {
 	// untouched: only the KEY SOURCE changes, never the payload math.
 	keySource   func() (string, error)
 	keyMu       sync.Mutex
+	refresh     singleflight.Group
 	keyCache    *rsa.PublicKey
 	keyCachedAt time.Time
 
+	janitors  sync.WaitGroup
 	mu        sync.Mutex
 	nonces    map[string]time.Time // nonce -> expiry
 	lastSweep time.Time
@@ -97,7 +101,12 @@ func NewVerifier(cfg Config, audit AuditFunc) (*Verifier, error) {
 
 // Enabled reports whether the verifier performs real work (nil-safe).
 func (v *Verifier) Enabled() bool {
-	return v != nil && (v.pub != nil || v.keySource != nil)
+	if v == nil {
+		return false
+	}
+	v.keyMu.Lock()
+	defer v.keyMu.Unlock()
+	return v.pub != nil || v.keySource != nil
 }
 
 // SetHostKeySource installs the live hub-key fetcher (returns the
@@ -115,6 +124,22 @@ func (v *Verifier) SetHostKeySource(f func() (string, error)) {
 // activeKey resolves the verification key for one message: live source with
 // cache first (老站「每次现取」语义 + 缓存), then the pinned fallback.
 func (v *Verifier) activeKey() (*rsa.PublicKey, error) {
+	// Only an expired key needs to join a hub request. Recheck after admission.
+	v.keyMu.Lock()
+	cached := v.keyCache
+	fresh := cached != nil && time.Since(v.keyCachedAt) < HostKeyCacheTTL
+	v.keyMu.Unlock()
+	if fresh {
+		return cached, nil
+	}
+	key, err, _ := v.refresh.Do("host", func() (any, error) { return v.loadKey() })
+	if err != nil {
+		return nil, err
+	}
+	return key.(*rsa.PublicKey), nil
+}
+
+func (v *Verifier) loadKey() (*rsa.PublicKey, error) {
 	v.keyMu.Lock()
 	src := v.keySource
 	cached := v.keyCache
@@ -190,7 +215,6 @@ func (v *Verifier) verify(rawBody []byte, signature, timestamp, nonce string) er
 		return fmt.Errorf("%w: %w [%s,%s]", errVerify, errVerifyTimeSkew, -VerifyPastSkew, VerifyFutureSkew)
 	}
 	// openssl_verify(body+timestamp+nonce, base64_decode(sig), pub, SHA256)
-	payload := string(rawBody) + timestamp + nonce
 	sig, err := base64.StdEncoding.DecodeString(signature)
 	if err != nil {
 		return fmt.Errorf("%w: signature is not base64: %w", errVerify, errVerifySignature)
@@ -200,13 +224,17 @@ func (v *Verifier) verify(rawBody []byte, signature, timestamp, nonce string) er
 		return err
 	}
 	digest := crypto.SHA256.New()
-	digest.Write([]byte(payload))
+	digest.Write(rawBody)
+	digest.Write([]byte(timestamp))
+	digest.Write([]byte(nonce))
 	if err := rsa.VerifyPKCS1v15(key, crypto.SHA256, digest.Sum(nil), sig); err != nil {
 		return fmt.Errorf("%w: %w", errVerify, errVerifySignature)
 	}
 	// Cache the nonce only after full success, mirroring the legacy
 	// Cache::put after openssl_verify (UnionHostVerify.php:75).
-	v.remember(nonce)
+	if !v.remember(nonce) {
+		return fmt.Errorf("%w: %w", errVerify, errVerifyReplay)
+	}
 	return nil
 }
 
@@ -218,7 +246,7 @@ func (v *Verifier) Middleware(next http.Handler) http.Handler {
 		return http.NotFoundHandler()
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, err := io.ReadAll(r.Body)
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 		if err != nil {
 			v.fail(w, r, "body_unreadable", "")
 			return
@@ -264,7 +292,7 @@ func (v *Verifier) fail(w http.ResponseWriter, r *http.Request, reason, nonce st
 		detail["remote"] = r.RemoteAddr
 	}
 	if nonce != "" {
-		detail["nonce"] = nonce
+		detail["nonce"] = nonce[:min(len(nonce), 128)]
 	}
 	v.audit.call("union.verify."+reason, detail)
 	writeError(w, http.StatusForbidden, codeForbidden, verifyFailureMsg)
@@ -277,7 +305,7 @@ func (v *Verifier) StartJanitor(ctxDone <-chan struct{}, interval time.Duration)
 	if !v.Enabled() || interval <= 0 {
 		return
 	}
-	go func() {
+	v.janitors.Go(func() {
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {
@@ -288,8 +316,10 @@ func (v *Verifier) StartJanitor(ctxDone <-chan struct{}, interval time.Duration)
 				v.sweep(v.now())
 			}
 		}
-	}()
+	})
 }
+
+func (v *Verifier) WaitJanitor() { v.janitors.Wait() }
 
 // seen reports whether nonce was already used (and still cached).
 func (v *Verifier) seen(nonce string) bool {
@@ -300,14 +330,19 @@ func (v *Verifier) seen(nonce string) bool {
 }
 
 // remember stores nonce for NonceTTL and lazily sweeps the cache.
-func (v *Verifier) remember(nonce string) {
+func (v *Verifier) remember(nonce string) bool {
 	now := v.now()
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	// Two concurrent requests can both pass the early check before verification.
+	if v.nonces[nonce].After(now) {
+		return false
+	}
 	v.nonces[nonce] = now.Add(NonceTTL)
-	if now.Sub(v.lastSweep) > NonceTTL/2 || len(v.nonces) > 256 {
+	if now.Sub(v.lastSweep) > NonceTTL/2 {
 		v.sweepLocked(now)
 	}
+	return true
 }
 
 // sweep drops expired nonce entries.

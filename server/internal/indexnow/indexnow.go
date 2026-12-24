@@ -8,10 +8,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"regexp"
 	"time"
+
+	"skin-nexus/server/internal/outbound"
 )
 
 // DefaultEndpoint is the protocol's submission host.
@@ -19,6 +22,8 @@ const DefaultEndpoint = "https://api.indexnow.org/indexnow"
 
 // MaxBatch is the protocol's per-request URL cap.
 const MaxBatch = 10
+
+var defaultClient = &http.Client{Timeout: 10 * time.Second, Transport: outbound.Transport(10*time.Second, nil), CheckRedirect: outbound.NoRedirect}
 
 // KeyShape is the protocol's key format: 8-128 characters of [a-zA-Z0-9-_].
 var KeyShape = regexp.MustCompile(`^[a-zA-Z0-9\-_]{8,128}$`)
@@ -34,7 +39,7 @@ type Client struct {
 }
 
 func (c *Client) active() bool {
-	return c.Enabled != nil && c.Enabled() && KeyShape.MatchString(c.Key)
+	return KeyShape.MatchString(c.Key) && c.Enabled != nil && c.Enabled()
 }
 
 // KeyFile reports the validation-file body and whether it should be served:
@@ -68,9 +73,20 @@ func (c *Client) Submit(ctx context.Context, urls []string, batchSize int) (acce
 	}
 	httpc := c.HTTP
 	if httpc == nil {
-		httpc = &http.Client{Timeout: 10 * time.Second}
+		httpc = defaultClient
+	} else {
+		clone := *httpc
+		clone.CheckRedirect = outbound.NoRedirect
+		if clone.Timeout <= 0 {
+			clone.Timeout = defaultClient.Timeout
+		}
+		httpc = &clone
 	}
 	for start := 0; start < len(urls); start += batchSize {
+		if ctx.Err() != nil {
+			failedBatches += 1 + (len(urls)-start-1)/batchSize
+			break
+		}
 		end := start + batchSize
 		if end > len(urls) {
 			end = len(urls)
@@ -89,6 +105,8 @@ func (c *Client) Submit(ctx context.Context, urls []string, batchSize int) (acce
 			failedBatches++
 			continue
 		}
+		// Drain small replies for connection reuse without buffering the peer's body.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 32<<10))
 		_ = resp.Body.Close()
 		if resp.StatusCode >= 300 {
 			slog.Warn("indexnow: submit", "status", resp.StatusCode)

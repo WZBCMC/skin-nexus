@@ -2,6 +2,8 @@ package union
 
 import (
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -164,7 +166,8 @@ func (a *API) handleUpdatePrivateKey(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := a.signer.SetKey(doc.PrivateKey, doc.PrivateKeyVersion); err != nil {
 		a.audit.call("union.updateprivatekey.rejected", map[string]any{"error": err.Error()})
-		writeError(w, http.StatusInternalServerError, codeIllegalArg, "hub private key rejected: "+err.Error())
+		slog.Warn("union: hub private key rejected", "error_type", fmt.Sprintf("%T", err))
+		writeError(w, http.StatusInternalServerError, codeIllegalArg, "hub private key rejected")
 		return
 	}
 	a.privateKeyVersion.Store(doc.PrivateKeyVersion)
@@ -216,7 +219,8 @@ func (a *API) handleSync(w http.ResponseWriter, r *http.Request) {
 	if a.hooks.ProfileListFunc != nil {
 		list, err := a.hooks.ProfileListFunc()
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, codeIllegalArg, "profile list unavailable: "+err.Error())
+			slog.Warn("union: profile list unavailable", "error_type", fmt.Sprintf("%T", err))
+			writeError(w, http.StatusInternalServerError, codeIllegalArg, "profile list unavailable")
 			return
 		}
 		if list != nil {
@@ -245,7 +249,8 @@ func (a *API) handleRemapUUID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := a.hooks.OnRemapUUID(body.Remapped); err != nil {
-		writeError(w, http.StatusInternalServerError, codeIllegalArg, "remap failed: "+err.Error())
+		slog.Warn("union: remap failed", "error_type", fmt.Sprintf("%T", err))
+		writeError(w, http.StatusInternalServerError, codeIllegalArg, "remap failed")
 		return
 	}
 	a.audit.call("union.remapuuid.applied", map[string]any{"count": len(body.Remapped)})
@@ -290,7 +295,8 @@ func (a *API) handleQueryEmail(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		detail["result"] = "error"
 		a.audit.call("union.queryemail", detail)
-		writeError(w, http.StatusInternalServerError, codeIllegalArg, "email lookup failed: "+err.Error())
+		slog.Warn("union: email lookup failed", "error_type", fmt.Sprintf("%T", err))
+		writeError(w, http.StatusInternalServerError, codeIllegalArg, "email lookup failed")
 		return
 	}
 	if !ok {
@@ -353,7 +359,8 @@ func (a *API) handleSelfDescription(w http.ResponseWriter, r *http.Request) {
 // plugin relays the hub status verbatim; 502 keeps the cause in the body while
 // making "this member could not reach/parse the hub" unambiguous.
 func (a *API) upstreamError(w http.ResponseWriter, err error) {
-	writeError(w, http.StatusBadGateway, codeUpstream, err.Error())
+	slog.Warn("union: hub request failed", "cause", classifyError(err))
+	writeError(w, http.StatusBadGateway, codeUpstream, "Union service is unavailable")
 }
 
 func (a *API) internalError(w http.ResponseWriter, msg string) {

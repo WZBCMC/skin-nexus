@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"time"
 )
@@ -12,13 +13,20 @@ import (
 // texture uploads run over shared campus NAT links; header/idle deadlines
 // carry the slowloris protection.
 func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	const budget = 300 * time.Second
+	// A socket write deadline alone does not cancel SQL and upstream calls.
+	bounded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), budget)
+		defer cancel()
+		handler.ServeHTTP(w, r.WithContext(ctx))
+	})
 	return &http.Server{
 		Addr:              addr,
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
+		Handler:           bounded,
+		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       120 * time.Second,
-		WriteTimeout:      300 * time.Second,
-		IdleTimeout:       120 * time.Second,
+		WriteTimeout:      budget,
+		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
 }

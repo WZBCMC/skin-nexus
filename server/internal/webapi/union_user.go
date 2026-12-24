@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"skin-nexus/server/internal/account"
 	"skin-nexus/server/internal/i18n"
 	"skin-nexus/server/internal/store"
@@ -35,27 +37,58 @@ func (b *Backend) MountUnion(out *union.Outbound, names *union.MemberNames) {
 // unionServerCache caches the hub server list for 60s (the list changes on
 // hub-side rotation, not per request; the UI shows it on every page open).
 type unionServerCache struct {
+	refresh   singleflight.Group
 	mu        sync.Mutex
 	doc       *union.ServerList
 	fetchedAt time.Time
 }
 
+// Only misses wait for a shared fetch. A disconnected leader releases its
+// followers to retry under their own deadline, without caching its error.
+func unionRead[T any](ctx context.Context, g *singleflight.Group, cached func() (T, error, bool), load func() (T, error)) (T, error) {
+	var zero T
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		if value, err, ok := cached(); ok {
+			return value, err
+		}
+		wait := g.DoChan("load", func() (any, error) {
+			if value, err, ok := cached(); ok {
+				return value, err
+			}
+			return load()
+		})
+		select {
+		case <-ctx.Done():
+			return zero, ctx.Err()
+		case v := <-wait:
+			if v.Err != nil {
+				if attempt == 0 && v.Shared && errors.Is(v.Err, context.Canceled) && ctx.Err() == nil {
+					continue
+				}
+				return zero, v.Err
+			}
+			return v.Val.(T), nil
+		}
+	}
+}
+
 func (c *unionServerCache) get(ctx context.Context, out *union.Outbound) (*union.ServerList, error) {
-	c.mu.Lock()
-	if c.doc != nil && time.Since(c.fetchedAt) < time.Minute {
-		doc := c.doc
-		c.mu.Unlock()
-		return doc, nil
-	}
-	c.mu.Unlock()
-	doc, err := out.ServerList(ctx)
-	if err != nil {
-		return nil, err
-	}
-	c.mu.Lock()
-	c.doc, c.fetchedAt = doc, time.Now()
-	c.mu.Unlock()
-	return doc, nil
+	return unionRead(ctx, &c.refresh, func() (*union.ServerList, error, bool) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.doc, nil, c.doc != nil && time.Since(c.fetchedAt) < time.Minute
+	}, func() (*union.ServerList, error) {
+		doc, err := out.ServerList(ctx)
+		if err == nil {
+			c.mu.Lock()
+			c.doc, c.fetchedAt = doc, time.Now()
+			c.mu.Unlock()
+		}
+		return doc, err
+	})
 }
 
 // ownedPlayer resolves uuid -> player and enforces uid ownership. Accepts
@@ -143,11 +176,12 @@ func (b *Backend) handleUnionServers(w http.ResponseWriter, r *http.Request) {
 // turning every page open into a fresh timeout while still picking up a real
 // change inside one session.
 type unionLevelCache struct {
-	mu     sync.Mutex
-	level  int
-	err    error
-	loaded bool
-	at     time.Time
+	refresh singleflight.Group
+	mu      sync.Mutex
+	level   int
+	err     error
+	loaded  bool
+	at      time.Time
 }
 
 const (
@@ -157,31 +191,26 @@ const (
 )
 
 func (c *unionLevelCache) get(ctx context.Context, out *union.Outbound) (int, error) {
-	c.mu.Lock()
-	if c.loaded {
+	return unionRead(ctx, &c.refresh, func() (int, error, bool) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
 		ttl := unionLevelTTL
 		if c.err != nil {
 			ttl = unionLevelRetryTTL
 		}
-		if time.Since(c.at) < ttl {
-			level, err := c.level, c.err
-			c.mu.Unlock()
-			return level, err
+		return c.level, c.err, c.loaded && time.Since(c.at) < ttl
+	}, func() (int, error) {
+		fctx, cancel := context.WithTimeout(ctx, unionLevelFetchTime)
+		defer cancel()
+		level, err := out.SecurityLevelNow(fctx)
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
 		}
-	}
-	c.mu.Unlock()
-
-	// Detached from the request: the answer is the same for everyone who asks in
-	// the next ten minutes, and a browser closing its tab must not leave the
-	// cache holding a cancelled-read error that every other player then inherits.
-	fctx, cancel := context.WithTimeout(context.Background(), unionLevelFetchTime)
-	defer cancel()
-	level, err := out.SecurityLevelNow(fctx)
-
-	c.mu.Lock()
-	c.level, c.err, c.loaded, c.at = level, err, true, time.Now()
-	c.mu.Unlock()
-	return level, err
+		c.mu.Lock()
+		c.level, c.err, c.loaded, c.at = level, err, true, time.Now()
+		c.mu.Unlock()
+		return level, err
+	})
 }
 
 // GET /api/v1/union/security-level — the hub's rating of this station (SL3/1/0).
