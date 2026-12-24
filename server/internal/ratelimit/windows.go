@@ -10,8 +10,9 @@ import (
 // hits and one hot key with an extreme configured limit must both fit.
 // Never evict an active bucket to admit a new key: that resets its quota.
 const (
-	MaxKeys     = 1 << 16
-	maxHitSlots = 2 << 20 // 16 MiB of int64 backing arrays per Windows
+	MaxKeys         = 1 << 16
+	maxHitSlots     = 2 << 20 // 16 MiB of int64 backing arrays per Windows
+	sweepIntervalMS = int64(time.Second / time.Millisecond)
 )
 
 type bucket struct {
@@ -19,9 +20,10 @@ type bucket struct {
 	window int64
 }
 type Windows struct {
-	mu       sync.Mutex
-	requests map[string]bucket
-	slots    int
+	mu                sync.Mutex
+	requests          map[string]bucket
+	slots             int
+	nextPressureSweep int64
 }
 
 // Key bounds retained identifiers. A leading NUL separates hashed keys
@@ -46,27 +48,40 @@ func (w *Windows) Take(key string, limit int, window time.Duration) bool {
 	if w.requests == nil {
 		w.requests = make(map[string]bucket)
 	}
-	b, ok := w.requests[id]
-	if !ok && len(w.requests) >= MaxKeys {
-		return false
-	}
 	// Take the timestamp inside the lock so concurrent arrivals stay ordered.
 	now := time.Now().UnixMilli()
+	b, ok := w.requests[id]
+	if !ok && len(w.requests) >= MaxKeys {
+		w.sweepOnPressureLocked(now)
+		if len(w.requests) >= MaxKeys {
+			return false
+		}
+	}
+	oldWindow := b.window
 	b.window = window.Milliseconds()
 	oldLen := len(b.hits)
 	b.expire(now)
 	if len(b.hits) >= limit {
-		if oldLen != len(b.hits) {
+		if oldLen != len(b.hits) || oldWindow != b.window {
 			w.requests[id] = b
 		}
 		return false
 	}
 	if len(b.hits) == cap(b.hits) {
 		n := min(limit, max(1, 2*len(b.hits)))
-		if w.slots+n-cap(b.hits) > maxHitSlots {
-			return false
+		growth := n - cap(b.hits)
+		if w.slots+growth > maxHitSlots {
+			// A route may have switched to a longer window. The sweep
+			// must see it before deciding whether this bucket is stale.
+			if ok && b.window != oldWindow {
+				w.requests[id] = b
+			}
+			w.sweepOnPressureLocked(now)
+			if w.slots+growth > maxHitSlots {
+				return false
+			}
 		}
-		w.slots += n - cap(b.hits)
+		w.slots += growth
 		hits := make([]int64, len(b.hits), n)
 		copy(hits, b.hits)
 		b.hits = hits
@@ -90,6 +105,18 @@ func (b *bucket) expire(now int64) {
 func (w *Windows) Sweep(now int64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.sweepLocked(now)
+}
+
+// Both budgets share one full scan per second under sustained pressure.
+func (w *Windows) sweepOnPressureLocked(now int64) {
+	if now >= w.nextPressureSweep {
+		w.nextPressureSweep = now + sweepIntervalMS
+		w.sweepLocked(now)
+	}
+}
+
+func (w *Windows) sweepLocked(now int64) {
 	for id, b := range w.requests {
 		b.expire(now)
 		if len(b.hits) == 0 {

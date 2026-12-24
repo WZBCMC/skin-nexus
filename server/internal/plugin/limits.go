@@ -32,6 +32,8 @@ func (l *routeLimits) close() {
 
 func (l *routeLimits) sweep() {
 	defer close(l.done)
+	// This ticker reclaims idle buckets. Take also reclaims expired routes
+	// at capacity, so a one-second quota need not wait for this tick.
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for {
@@ -45,7 +47,7 @@ func (l *routeLimits) sweep() {
 }
 
 func (l *routeLimits) allow(key string, max int, window time.Duration) bool {
-	if l == nil || max <= 0 || window <= 0 {
+	if l == nil {
 		return true
 	}
 	return l.windows.Take(key, max, window)
