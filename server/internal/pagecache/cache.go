@@ -3,6 +3,7 @@ package pagecache
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 )
@@ -38,41 +39,45 @@ func (c *Cache[T]) Get(ctx context.Context, ttl time.Duration, fetch func(contex
 		c.mu.Unlock()
 		return v, nil
 	}
-	if p := c.pending; p != nil {
-		c.mu.Unlock()
-		select {
-		case <-p.done:
-			return p.value, p.err
-		case <-ctx.Done():
-			var zero T
-			return zero, ctx.Err()
-		}
+	p := c.pending
+	if p == nil {
+		p = &load[T]{done: make(chan struct{})}
+		c.pending = p
+		go c.fetch(ctx, p, fetch)
 	}
-	p := &load[T]{done: make(chan struct{})}
-	c.pending = p
 	c.mu.Unlock()
+	select {
+	case <-p.done:
+		return p.value, p.err
+	case <-ctx.Done():
+		var zero T
+		return zero, ctx.Err()
+	}
+}
 
+// Each caller owns its wait. The shared read keeps request values but has
+// its own deadline, even if the first caller disconnects.
+func (c *Cache[T]) fetch(ctx context.Context, p *load[T], fetch func(context.Context) (T, error)) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	defer func() {
+		panicked := recover() != nil
+		if panicked {
+			p.err = errors.New("pagecache: fetch panicked")
+		}
 		c.mu.Lock()
 		if c.pending == p {
 			c.pending = nil
+			if p.err == nil {
+				c.value, c.at = p.value, time.Now()
+			} else if !panicked && !c.at.IsZero() {
+				p.value, p.err = c.value, nil
+			}
 		}
 		close(p.done)
 		c.mu.Unlock()
 	}()
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
 	p.value, p.err = fetch(ctx)
-	c.mu.Lock()
-	if c.pending == p {
-		if p.err == nil {
-			c.value, c.at = p.value, time.Now()
-		} else if !c.at.IsZero() {
-			p.value, p.err = c.value, nil
-		}
-	}
-	c.mu.Unlock()
-	return p.value, p.err
 }
 
 // Options allows lightweight stores to implement just the original option port.
