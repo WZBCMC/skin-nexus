@@ -29,10 +29,10 @@ import (
 // names is the peer-name resolver (nil = never fill a name, the list shows
 // addresses exactly as before).
 func (b *Backend) MountUnion(out *union.Outbound, names *union.MemberNames, reads *pagecache.Reads) {
-	b.union = out
 	b.unionSrv = &unionServerCache{reads: reads}
 	b.unionLevel = &unionLevelCache{reads: reads}
 	b.memberNames = names
+	b.union.Store(out)
 }
 
 // unionServerCache caches the hub server list for 60s (the list changes on
@@ -135,7 +135,7 @@ func writeUnionUpstreamErr(w http.ResponseWriter, err error) {
 func (b *Backend) unionUser(w http.ResponseWriter, r *http.Request) (int64, bool) {
 	// Hot gate FIRST (2026-10-24 拍板「关闭即全 404」): a disabled module must
 	// be indistinguishable from an absent one even before authentication.
-	if b.union == nil || !b.union.Enabled() {
+	if !b.union.Load().Enabled() {
 		http.NotFound(w, r)
 		return 0, false
 	}
@@ -152,7 +152,7 @@ func (b *Backend) handleUnionServers(w http.ResponseWriter, r *http.Request) {
 	if _, ok := b.unionUser(w, r); !ok {
 		return
 	}
-	doc, err := b.unionSrv.get(r.Context(), b.union)
+	doc, err := b.unionSrv.get(r.Context(), b.union.Load())
 	if err != nil {
 		writeUnionUpstreamErr(w, err)
 		return
@@ -222,7 +222,7 @@ func (b *Backend) handleUnionSecurityLevel(w http.ResponseWriter, r *http.Reques
 	if _, ok := b.unionUser(w, r); !ok {
 		return
 	}
-	level, err := b.unionLevel.get(r.Context(), b.union)
+	level, err := b.unionLevel.get(r.Context(), b.union.Load())
 	if err != nil {
 		writeUnionUpstreamErr(w, err)
 		return
@@ -241,7 +241,7 @@ func (b *Backend) handleUnionDetail(w http.ResponseWriter, r *http.Request) {
 		b.unionOwnErr(w, err)
 		return
 	}
-	doc, err := b.union.DetailByUUID(r.Context(), canon)
+	doc, err := b.union.Load().DetailByUUID(r.Context(), canon)
 	if err != nil {
 		writeUnionUpstreamErr(w, err)
 		return
@@ -259,7 +259,7 @@ func (b *Backend) handleUnionUnmapped(w http.ResponseWriter, r *http.Request) {
 		writeErrCode(w, http.StatusBadRequest, "missing name", i18n.MsgMissingField)
 		return
 	}
-	list, err := b.union.UnmappedByName(r.Context(), name)
+	list, err := b.union.Load().UnmappedByName(r.Context(), name)
 	if err != nil {
 		writeUnionUpstreamErr(w, err)
 		return
@@ -285,7 +285,7 @@ func (b *Backend) handleUnionBind(w http.ResponseWriter, r *http.Request) {
 		b.unionOwnErr(w, err)
 		return
 	}
-	tok, err := b.union.Bind(r.Context(), canon)
+	tok, err := b.union.Load().Bind(r.Context(), canon)
 	if err != nil {
 		writeUnionUpstreamErr(w, err)
 		return
@@ -312,7 +312,7 @@ func (b *Backend) handleUnionBindTo(w http.ResponseWriter, r *http.Request) {
 		b.unionOwnErr(w, err)
 		return
 	}
-	if err := b.union.BindTo(r.Context(), canon, body.Token); err != nil {
+	if err := b.union.Load().BindTo(r.Context(), canon, body.Token); err != nil {
 		writeUnionUpstreamErr(w, err)
 		return
 	}
@@ -337,7 +337,7 @@ func (b *Backend) handleUnionUnbind(w http.ResponseWriter, r *http.Request) {
 		b.unionOwnErr(w, err)
 		return
 	}
-	if err := b.union.Unbind(r.Context(), canon); err != nil {
+	if err := b.union.Load().Unbind(r.Context(), canon); err != nil {
 		writeUnionUpstreamErr(w, err)
 		return
 	}
@@ -371,7 +371,7 @@ func (b *Backend) handleUnionRemapUUID(w http.ResponseWriter, r *http.Request) {
 		writeErrCode(w, http.StatusBadRequest, "target UUID is not valid", i18n.MsgPlayerUUIDBad)
 		return
 	}
-	if err := b.union.RemapUUID(r.Context(), me, target); err != nil {
+	if err := b.union.Load().RemapUUID(r.Context(), me, target); err != nil {
 		writeUnionUpstreamErr(w, err)
 		return
 	}

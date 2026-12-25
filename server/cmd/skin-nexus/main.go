@@ -340,6 +340,7 @@ func main() {
 			trustKeys = keys
 		}
 	}
+	jobsReady := make(chan struct{})
 	pluginHost := plugin.NewHost(plugin.RuntimeConfig{
 		Dir:             cfg.PluginsDir,
 		StateDir:        cfg.PluginStateDir,
@@ -347,6 +348,7 @@ func main() {
 		MarketURL:       cfg.PluginMarketURL,
 		UploadMax:       cfg.PluginUploadMax,
 		Jobs:            jobs.New(st.DBX()),
+		JobsReady:       jobsReady,
 		HostVersion:     version,
 		State:           st,
 		Store:           pluginStore{st: st},
@@ -1148,6 +1150,8 @@ func main() {
 		logx.Fatal("serveraccess retention", "error", err)
 	}
 	defer sastack.stopRetention()
+	// The account bridge, Union hooks and all other services are now wired.
+	close(jobsReady)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.ListenAndServe() }()
 
@@ -1166,10 +1170,13 @@ func main() {
 	// not a hard process kill: join in-flight cleanup before closing SQL.
 	grace, finish := context.WithTimeout(context.Background(), 9*time.Second)
 	defer finish()
+	// Stop renderer admission and wake capacity waiters immediately, even
+	// while HTTP is draining. An encoder already running must still finish.
+	var shutdown sync.WaitGroup
+	shutdown.Go(av.renders.work.Shutdown)
 	if err := drainAndStop(grace, srv, func() {
 		stopMaintenance()
 		unionCancel()
-		var shutdown sync.WaitGroup
 		for _, queue := range []*jobs.Background{backend.MailTasks, backend.UnionTasks, indexNow.Tasks} {
 			shutdown.Go(func() { queue.Shutdown(grace) })
 		}

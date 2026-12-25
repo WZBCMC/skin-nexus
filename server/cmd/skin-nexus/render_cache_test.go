@@ -8,7 +8,39 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 )
+
+func TestShutdownJoinsAbandonedRender(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Use channels owned by this bubble so capacity waits are observable.
+		slots, admission := renderSlots, renderAdmission
+		renderSlots, renderAdmission = make(chan struct{}, 1), make(chan struct{}, 2)
+		defer func() { renderSlots, renderAdmission = slots, admission }()
+		renderSlots <- struct{}{}
+		d := &avatarDeps{}
+		s := renderSpec{kind: "avatar", size: 32}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { _, err := d.renderPNG(ctx, s); done <- err }()
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) || len(renderAdmission) != 1 {
+			t.Fatal("missing detached capacity wait", err)
+		}
+		start := time.Now()
+		d.renders.work.Shutdown()
+		if len(renderAdmission) != 0 || time.Since(start) != 0 {
+			t.Fatal("waited for capacity timeout or returned before release")
+		}
+		s.size++
+		if _, err := d.renderPNG(t.Context(), s); !errors.Is(err, context.Canceled) {
+			t.Fatal("renderer admitted work after shutdown", err)
+		}
+	})
+}
 
 func TestConditionalImagesAndDeletion(t *testing.T) {
 	d := newAvatarDeps(t, fakeAvatarStore{})

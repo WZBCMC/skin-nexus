@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 	"skin-nexus/server/internal/avatargen"
+	"skin-nexus/server/internal/pagecache"
 	"skin-nexus/server/internal/texture"
 )
 
@@ -38,6 +39,7 @@ type renderedPNG struct {
 }
 type renderCache struct {
 	group   singleflight.Group
+	work    pagecache.Reads
 	mu      sync.Mutex
 	recent  list.List
 	entries map[string]*list.Element
@@ -106,6 +108,13 @@ func (d *avatarDeps) renderPNG(ctx context.Context, s renderSpec) (*renderedPNG,
 		return d.existingRender(s.hash, hit)
 	}
 	ch := d.renders.group.DoChan(key, func() (any, error) {
+		// The first caller can disconnect while other callers still need
+		// this result. The server owns the shared callback until it exits.
+		work, finish, err := d.renders.work.StartTimeout(ctx, 5*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		defer finish()
 		if hit := d.renders.lookup(key); hit != nil {
 			return d.existingRender(s.hash, hit)
 		}
@@ -118,8 +127,11 @@ func (d *avatarDeps) renderPNG(ctx context.Context, s renderSpec) (*renderedPNG,
 		select {
 		case renderSlots <- struct{}{}:
 			defer func() { <-renderSlots }()
-		case <-time.After(5 * time.Second):
-			return nil, context.DeadlineExceeded
+		case <-work.Done():
+			return nil, work.Err()
+		}
+		if err := work.Err(); err != nil {
+			return nil, err
 		}
 		var img *image.NRGBA
 		if s.hash == "" && s.kind == "avatar" {
@@ -173,7 +185,7 @@ func (d *avatarDeps) renderPNG(ctx context.Context, s renderSpec) (*renderedPNG,
 
 func (d *avatarDeps) writeRender(w http.ResponseWriter, r *http.Request, s renderSpec) {
 	p, err := d.renderPNG(r.Context(), s)
-	if err != nil && s.kind == "avatar" && s.hash != "" && r.Context().Err() == nil && !errors.Is(err, context.DeadlineExceeded) {
+	if err != nil && s.kind == "avatar" && s.hash != "" && r.Context().Err() == nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 		s.hash = ""
 		p, err = d.renderPNG(r.Context(), s)
 	}
@@ -181,7 +193,7 @@ func (d *avatarDeps) writeRender(w http.ResponseWriter, r *http.Request, s rende
 		if r.Context().Err() != nil {
 			return
 		}
-		if errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			http.Error(w, "renderer busy", http.StatusServiceUnavailable)
 			return
 		}

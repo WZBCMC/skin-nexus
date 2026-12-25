@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"skin-nexus/server/internal/accesslog"
@@ -131,7 +132,7 @@ type Backend struct {
 
 	// union is the MUA Union hub client (nil or disabled -> no /api/v1/union/*
 	// routes exist at all: zero surface for non-alliance deployments).
-	union    *union.Outbound
+	union    atomic.Pointer[union.Outbound]
 	unionSrv *unionServerCache
 	// unionLevel caches the hub's security-level verdict for this station so one
 	// page open is not two hub calls (see unionLevelCache in union_user.go).
@@ -210,11 +211,17 @@ func writeAccountErr(w http.ResponseWriter, err *account.Error) {
 	writeJSON(w, err.Status(), err.Body())
 }
 
-// Run sync independently of the originating request. Keep the literal
+// The queue owns accepted work. A synchronous rejection still uses the
+// originating caller's remaining budget. Keep the literal
 // InsertAudit actions in each caller for the bilingual audit inventory.
-func (b *Backend) announceProfile(send func(context.Context) error, failed func(context.Context, error)) {
+func (b *Backend) announceProfile(ctx context.Context, send func(context.Context) error, failed func(context.Context, error)) {
 	report := func(parent context.Context, err error) {
-		ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+		budget := 2 * time.Second
+		if deadline, ok := parent.Deadline(); ok {
+			// Leave time for the committed mutation to return its result.
+			budget = min(budget, time.Until(deadline)/2)
+		}
+		ctx, cancel := context.WithTimeout(parent, budget)
 		defer cancel()
 		failed(ctx, err)
 	}
@@ -226,17 +233,18 @@ func (b *Backend) announceProfile(send func(context.Context) error, failed func(
 			report(parent, err)
 		}
 	}) {
-		report(context.Background(), errors.New("union sync queue unavailable"))
+		report(ctx, errors.New("union sync queue unavailable"))
 	}
 }
 
 // SyncProfileCreate announces a new profile to the Union hub (shared by the web
 // handler and the account service).
 func (b *Backend) SyncProfileCreate(ctx context.Context, uuid, name string) {
-	if b.union == nil || !b.union.Enabled() {
+	out := b.union.Load()
+	if !out.Enabled() {
 		return
 	}
-	b.announceProfile(func(ctx context.Context) error { return b.union.SyncProfileCreate(ctx, uuid, name) }, func(audit context.Context, err error) {
+	b.announceProfile(ctx, func(ctx context.Context) error { return out.SyncProfileCreate(ctx, uuid, name) }, func(audit context.Context, err error) {
 		b.Store.InsertAudit(audit, 0, "union_sync_create_failed",
 			map[string]interface{}{"uuid": uuid, "name": name, "error": err.Error()})
 		slog.Warn("union sync create failed", "uuid", uuid, "name", name, "error", err)
@@ -245,10 +253,11 @@ func (b *Backend) SyncProfileCreate(ctx context.Context, uuid, name string) {
 
 // SyncProfileRename announces a rename under the uuid that did not move.
 func (b *Backend) SyncProfileRename(ctx context.Context, uuid, name string) {
-	if b.union == nil || !b.union.Enabled() {
+	out := b.union.Load()
+	if !out.Enabled() {
 		return
 	}
-	b.announceProfile(func(ctx context.Context) error { return b.union.SyncProfileRename(ctx, uuid, name) }, func(audit context.Context, err error) {
+	b.announceProfile(ctx, func(ctx context.Context) error { return out.SyncProfileRename(ctx, uuid, name) }, func(audit context.Context, err error) {
 		b.Store.InsertAudit(audit, 0, "union_sync_rename_failed",
 			map[string]interface{}{"uuid": uuid, "name": name, "error": err.Error()})
 		slog.Warn("union sync rename failed", "uuid", uuid, "name", name, "error", err)
@@ -257,10 +266,11 @@ func (b *Backend) SyncProfileRename(ctx context.Context, uuid, name string) {
 
 // SyncProfileDelete retires a profile the hub is still publishing for us.
 func (b *Backend) SyncProfileDelete(ctx context.Context, uuid, name string) {
-	if b.union == nil || !b.union.Enabled() {
+	out := b.union.Load()
+	if !out.Enabled() {
 		return
 	}
-	b.announceProfile(func(ctx context.Context) error { return b.union.SyncProfileDelete(ctx, uuid) }, func(audit context.Context, err error) {
+	b.announceProfile(ctx, func(ctx context.Context) error { return out.SyncProfileDelete(ctx, uuid) }, func(audit context.Context, err error) {
 		b.Store.InsertAudit(audit, 0, "union_sync_delete_failed",
 			map[string]interface{}{"uuid": uuid, "name": name, "error": err.Error()})
 		slog.Warn("union sync delete failed", "uuid", uuid, "name", name, "error", err)
@@ -377,7 +387,7 @@ func (b *Backend) Handler() http.Handler {
 	// forever. Off still answers 404 on every route: zero surface.)
 	requireUnion := func(h http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			if b.union == nil || !b.union.Enabled() {
+			if !b.union.Load().Enabled() {
 				// Calls against a disabled module are a misconfiguration
 				// signal worth seeing in the panel, not silence.
 				b.webAccessLog(r, accesslog.Entry{Kind: accesslog.UnionIn,
@@ -609,7 +619,7 @@ func (b *Backend) handleSiteConfig(w http.ResponseWriter, r *http.Request) {
 		"site_name":       b.SiteName,
 		"invite_required": b.inviteRequired(r.Context()),
 		"mail_configured": b.smtpConfig(r.Context()) != nil,
-		"union_enabled":   b.union != nil && b.union.Enabled(),
+		"union_enabled":   b.union.Load().Enabled(),
 		"max_upload_kb":   b.Store.MaxUploadKB(r.Context(), texture.MaxUploadBytes>>10),
 		// The help page states the email-verification step only when the gate is
 		// actually on; without this it would either guess or stay silent on the
