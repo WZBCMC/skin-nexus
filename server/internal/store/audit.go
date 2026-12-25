@@ -140,7 +140,15 @@ func (m *Mysql) GetOptions(ctx context.Context, keys []string) (map[string]strin
 // GetOption reads one runtime setting, preserving explicit empty values.
 func (m *Mysql) GetOption(ctx context.Context, k string) (string, bool, error) {
 	var v sql.NullString
-	err := m.db.QueryRowContext(ctx, `SELECT v FROM options WHERE k = ?`, k).Scan(&v)
+	var stmt dbx.Statements = m.db
+	query := "SELECT v FROM options WHERE k = ?"
+	if strings.HasPrefix(k, "plugin_enabled:") {
+		stmt = m.db.Statements(ctx)
+		if stmt != m.db {
+			query += m.Engine().LockSQL()
+		}
+	}
+	err := stmt.QueryRowContext(ctx, query, k).Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}

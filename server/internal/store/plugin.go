@@ -89,10 +89,16 @@ func scanPluginMeta(row interface{ Scan(...any) error }) (*PluginMeta, error) {
 }
 
 func (m *Mysql) GetPluginMeta(ctx context.Context, name string) (*PluginMeta, error) {
-	return scanPluginMeta(m.db.Statements(ctx).QueryRowContext(ctx,
-		`SELECT name, version, hook_api, runtime, manifest, config, schema_version,
+	stmt := m.db.Statements(ctx)
+	query := `SELECT name, version, hook_api, runtime, manifest, config, schema_version,
 		        source, trust, signer, checksum, state, last_error, installed_at, updated_at
-		   FROM plugin_meta WHERE name = ?`, name))
+		   FROM plugin_meta WHERE name = ?`
+	if stmt != m.db {
+		// Serialize all configuration and lifecycle writes on this row.
+		// File-backed SQLite takes its writer lock at BEGIN IMMEDIATE.
+		query += m.Engine().LockSQL()
+	}
+	return scanPluginMeta(stmt.QueryRowContext(ctx, query, name))
 }
 
 func (m *Mysql) UpsertPluginMeta(ctx context.Context, p PluginMeta) error {
@@ -131,6 +137,9 @@ func (m *Mysql) UpsertPluginMeta(ctx context.Context, p PluginMeta) error {
 // ListEnabledPlugins also finds names whose live directory or metadata is
 // missing. The enable option survives a failed load and is authoritative.
 func (m *Mysql) ListEnabledPlugins(ctx context.Context) ([]string, error) {
+	if err := m.settlePluginActivations(ctx); err != nil {
+		return nil, err
+	}
 	rows, err := m.db.Statements(ctx).QueryContext(ctx,
 		`SELECT k FROM options WHERE k LIKE 'plugin!_enabled:%' ESCAPE '!' AND v = '1' ORDER BY k`)
 	if err != nil {
@@ -499,14 +508,15 @@ func (m *Mysql) DeletePluginData(ctx context.Context, plugin string) error {
 		return err
 	}
 	defer tx.Rollback()
+	// Match the activation/configuration lock order, including job cleanup.
 	for _, q := range []string{
+		`DELETE FROM plugin_meta WHERE name=?`,
 		`DELETE FROM host_jobs WHERE plugin=?`,
 		`DELETE FROM plugin_kv WHERE plugin=?`,
 		`DELETE FROM plugin_docs WHERE plugin=?`,
 		`DELETE FROM plugin_secrets WHERE plugin=?`,
 		`DELETE FROM plugin_migrations WHERE plugin=?`,
 		`DELETE FROM plugin_install_tx WHERE plugin=?`,
-		`DELETE FROM plugin_meta WHERE name=?`,
 	} {
 		if _, err := tx.ExecContext(ctx, q, plugin); err != nil {
 			return err

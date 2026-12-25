@@ -18,6 +18,59 @@ type configDeclaration struct {
 	Config        *ConfigSpec
 }
 
+// Only a hint to perform a separate pre-upgrade import. The activation
+// itself always checks the locked row, even when the schemas look alike.
+func needsConfigMigration(meta PluginMetaRecord, incoming *ConfigSpec) bool {
+	if len(meta.Config) == 0 || bytes.Equal(meta.Config, []byte("{}")) {
+		return false
+	}
+	var stored configDeclaration
+	return incoming == nil || json.Unmarshal(meta.Manifest, &stored) != nil ||
+		stored.Config == nil || !bytes.Equal(stored.Config.Schema, incoming.Schema)
+}
+
+func (m *Manager) migrateStoredConfig(ctx context.Context, name string, incoming *ConfigSpec, managed bool) error {
+	return m.withConfigWrite(ctx, name, func(ctx context.Context, meta *PluginMetaRecord) error {
+		if meta == nil {
+			return nil
+		}
+		return m.flushStoredConfig(ctx, name, *meta, incoming, managed)
+	})
+}
+
+// The SQL manifest classifies the public row on the next boot. Change
+// only that declaration, preserving even unknown fields of the committed
+// package. Never stamp a failed candidate's version, digest or permissions.
+func repairManifest(meta PluginMetaRecord, schema json.RawMessage) ([]byte, error) {
+	fields := make(map[string]json.RawMessage)
+	if len(meta.Manifest) == 0 {
+		// historicalConfig admitted only empty or entirely secret data.
+		// Leave guard registrations unknown when there is no prior record.
+		fields["name"], _ = json.Marshal(meta.Name)
+		fields["version"], _ = json.Marshal(meta.Version)
+	} else {
+		var stored configDeclaration
+		if err := json.Unmarshal(meta.Manifest, &stored); err != nil {
+			return nil, err
+		}
+		if stored.Name != meta.Name || stored.Version != meta.Version {
+			return nil, errors.New("plugin manifest identity mismatch; restore the original SQL manifest")
+		}
+		if stored.Config != nil && bytes.Equal(stored.Config.Schema, schema) {
+			return meta.Manifest, nil
+		}
+		if err := json.Unmarshal(meta.Manifest, &fields); err != nil {
+			return nil, err
+		}
+	}
+	config, err := json.Marshal(ConfigSpec{Schema: schema})
+	if err != nil {
+		return nil, err
+	}
+	fields["config"] = config
+	return json.Marshal(fields)
+}
+
 func (m *Manager) historicalConfig(name string, meta PluginMetaRecord, raw map[string]any) (*ConfigSpec, error) {
 	var stored configDeclaration
 	if len(meta.Manifest) != 0 {
@@ -189,9 +242,15 @@ func (m *Manager) flushStoredConfig(ctx context.Context, name string, meta Plugi
 		changed = f.removeEmptyPath(raw) || changed
 	}
 	for _, f := range old.regular {
-		if _, exists := f.parent(raw, false)[f.name]; exists && !retained[f.key] {
+		if retained[f.key] {
+			continue
+		}
+		if _, exists := f.parent(raw, false)[f.name]; exists {
+			// Leave live values in place for readSecrets below.
 			changed = true
-			break
+		} else {
+			// A prior save can strip the last leaf but leave its group.
+			changed = f.removeEmptyPath(raw) || changed
 		}
 	}
 	if !changed {
@@ -205,5 +264,5 @@ func (m *Manager) flushStoredConfig(ctx context.Context, name string, meta Plugi
 	for _, f := range old.regular {
 		f.removeEmptyPath(raw)
 	}
-	return m.saveConfig(ctx, name, schema, raw, legacy)
+	return m.writeConfig(ctx, name, schema, raw, legacy, nil)
 }

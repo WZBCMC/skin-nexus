@@ -107,18 +107,38 @@ func (m *Manager) loadConfig(ctx context.Context, name string, info Info, snapsh
 	cfg.importSecrets = legacy
 	values, err := schema.Normalize(raw)
 	if err != nil {
-		// An unrelated invalid public setting must not erase the valid
-		// secrets needed by the repair form. Never expose arbitrary raw
-		// configuration (it may contain unknown fields).
-		for _, f := range schema.secrets {
-			if v, ok := f.parent(raw, false)[f.name].(string); ok {
-				f.parent(cfg.values, true)[f.name] = v
-			}
-		}
+		cfg.values = repairValues(schema.Fields, raw)
 		return schema, cfg, err
 	}
 	cfg.values = values
 	return schema, cfg, nil
+}
+
+// A missing or invalid field must not discard valid siblings. Walk only
+// declared fields, including within a partially valid group. Keep secrets
+// for masked round trips and require full validation again on save.
+func repairValues(fields []*ConfigField, raw map[string]any) map[string]any {
+	out := defaultsForFields(fields)
+	for _, f := range fields {
+		v := raw[f.Name]
+		if v == nil {
+			continue
+		}
+		if f.Secret {
+			// Preserve even a legacy string that violates a new constraint.
+			// A masked save must revalidate it, never silently delete it.
+			if secret, ok := v.(string); ok {
+				out[f.Name] = secret
+			}
+		} else if f.Type == "object" {
+			if group, ok := v.(map[string]any); ok {
+				out[f.Name] = repairValues(f.Properties, group)
+			}
+		} else if valid, err := validateField(f, v, f.Name); err == nil {
+			out[f.Name] = valid
+		}
+	}
+	return out
 }
 
 // Read every secret before returning a writable snapshot. Only the SQL
@@ -278,7 +298,13 @@ func (m *Manager) SavePluginConfig(ctx context.Context, name string, values map[
 			}
 		}
 	}
-	if err := m.saveConfig(ctx, name, schema, normalized, changes); err != nil {
+	err = m.withConfigWrite(ctx, name, func(ctx context.Context, meta *PluginMetaRecord) error {
+		if !inst.loadFailed {
+			meta = nil
+		}
+		return m.writeConfig(ctx, name, schema, normalized, changes, meta)
+	})
+	if err != nil {
 		// A commit error need not mean rollback. Never allow a pending
 		// legacy import to resurrect a rotated or deleted credential.
 		inst.config.uncertain.Store(true)
@@ -334,7 +360,12 @@ func (m *Manager) flushLegacyConfig(ctx context.Context, name string, incoming *
 		if err != nil || !ok {
 			return err
 		}
-		return m.flushStoredConfig(ctx, name, meta, incoming, true)
+		var stored configDeclaration
+		if (len(meta.Config) == 0 || bytes.Equal(meta.Config, []byte("{}"))) &&
+			json.Unmarshal(meta.Manifest, &stored) == nil && stored.Config == nil {
+			return nil
+		}
+		return m.migrateStoredConfig(ctx, name, incoming, true)
 	}
 	if err := m.refreshConfig(ctx, inst); err != nil {
 		return err
@@ -342,30 +373,59 @@ func (m *Manager) flushLegacyConfig(ctx context.Context, name string, incoming *
 	if len(inst.config.importSecrets) == 0 {
 		return nil
 	}
-	values, legacy, err := m.readConfig(ctx, name, inst.configSchema, nil)
+	err := m.withConfigWrite(ctx, name, func(ctx context.Context, _ *PluginMetaRecord) error {
+		values, legacy, err := m.readConfig(ctx, name, inst.configSchema, nil)
+		if err != nil {
+			return err
+		}
+		return m.writeConfig(ctx, name, inst.configSchema, values, legacy, nil)
+	})
 	if err != nil {
-		return err
-	}
-	if err := m.saveConfig(ctx, name, inst.configSchema, values, legacy); err != nil {
 		return err
 	}
 	inst.config.importSecrets = nil
 	return nil
 }
 
-func (m *Manager) saveConfig(ctx context.Context, name string, schema *ConfigSchema, normalized map[string]any, changes map[string]string) error {
+// Called only with the metadata row locked. A repair owns the config
+// declaration, never the executable identity or guard registrations.
+func (m *Manager) writeConfig(ctx context.Context, name string, schema *ConfigSchema, normalized map[string]any, changes map[string]string, repair *PluginMetaRecord) error {
 	public := cloneJSON(normalized).(map[string]any)
 	schema.stripSecrets(public)
 	raw, err := json.Marshal(public)
 	if err != nil {
 		return err
 	}
+	if err := m.writeSecrets(ctx, name, changes); err != nil {
+		return err
+	}
+	st := m.platformStore()
+	if repair == nil {
+		return st.SetPluginConfig(ctx, name, raw)
+	}
+	manifest, err := repairManifest(*repair, schema.Raw)
+	if err != nil {
+		return err
+	}
+	if bytes.Equal(manifest, repair.Manifest) {
+		return st.SetPluginConfig(ctx, name, raw)
+	}
+	repair.Manifest, repair.Config = manifest, raw
+	return st.UpsertPluginMeta(ctx, *repair)
+}
+
+func (m *Manager) withConfigWrite(ctx context.Context, name string, apply func(context.Context, *PluginMetaRecord) error) error {
 	ready := false
-	err = m.withActivation(ctx, func(ctx context.Context) error {
-		if err := m.writeSecrets(ctx, name, changes); err != nil {
+	err := m.withActivation(ctx, func(ctx context.Context) error {
+		meta, ok, err := m.platformStore().GetPluginMeta(ctx, name)
+		if err != nil {
 			return err
 		}
-		if err := m.platformStore().SetPluginConfig(ctx, name, raw); err != nil {
+		var locked *PluginMetaRecord
+		if ok {
+			locked = &meta
+		}
+		if err := apply(ctx, locked); err != nil {
 			return err
 		}
 		ready = true

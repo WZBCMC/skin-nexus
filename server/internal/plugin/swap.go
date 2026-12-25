@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -168,8 +169,7 @@ func (m *Manager) managedOrigin(name string, meta PluginMetaRecord) (bundleOrigi
 	return o, nil
 }
 
-// MySQL may reorder object members inside raw config and form schemas.
-// Compare the decoded fields without rounding large integers to float64.
+// MySQL can reorder objects and rewrite numbers in raw config/form schemas.
 func manifestFields(m Manifest) (map[string]any, error) {
 	raw, err := json.Marshal(m)
 	if err != nil {
@@ -178,22 +178,53 @@ func manifestFields(m Manifest) (map[string]any, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var fields map[string]any
-	err = dec.Decode(&fields)
-	return fields, err
+	if err := dec.Decode(&fields); err != nil {
+		return nil, err
+	}
+	canonicalNumbers(fields)
+	return fields, nil
+}
+
+// Keep a signed coefficient and a decimal exponent. Only the exponent itself
+// needs arithmetic, so even 1e1000000000 never allocates a billion digits.
+// UseNumber has already checked the JSON number grammar.
+func canonicalNumbers(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, child := range v {
+			v[key] = canonicalNumbers(child)
+		}
+	case []any:
+		for i, child := range v {
+			v[i] = canonicalNumbers(child)
+		}
+	case json.Number:
+		n := v.String()
+		var exponent big.Int
+		if i := strings.IndexAny(n, "eE"); i >= 0 {
+			exponent.SetString(n[i+1:], 10)
+			n = n[:i]
+		}
+		n, negative := strings.CutPrefix(n, "-")
+		whole, fraction, _ := strings.Cut(n, ".")
+		digits := strings.TrimLeft(whole+fraction, "0")
+		if digits == "" {
+			return json.Number("0")
+		}
+		coefficient := strings.TrimRight(digits, "0")
+		exponent.Add(&exponent, big.NewInt(int64(len(digits)-len(coefficient)-len(fraction))))
+		if negative {
+			coefficient = "-" + coefficient
+		}
+		return json.Number(coefficient + "e" + exponent.String())
+	}
+	return value
 }
 
 // Restoration skips the usual metadata write. Require the exact generation
 // that wrote the row before executing any of its code, including top-level JS.
-func (m *Manager) verifyRestore(ctx context.Context, inst *instance, enabled bool) error {
-	st := m.platformStore()
-	if st == nil {
-		return nil
-	}
+func verifyRestore(meta PluginMetaRecord, inst *instance, enabled bool) error {
 	name := inst.info.Name
-	meta, ok, err := st.GetPluginMeta(ctx, name)
-	if err != nil {
-		return err
-	}
 	want := "disabled"
 	if enabled {
 		want = "enabled"
@@ -201,7 +232,7 @@ func (m *Manager) verifyRestore(ctx context.Context, inst *instance, enabled boo
 	origin := bundleOrigin{Name: name, Version: inst.info.Version, Source: inst.source,
 		Trust: inst.trust, Signer: inst.signer, Checksum: inst.checksum}
 	var snapshot storedManifest
-	if !ok || !origin.matches(meta) || meta.State != want ||
+	if !origin.matches(meta) || meta.State != want ||
 		json.Unmarshal(meta.Manifest, &snapshot) != nil || snapshot.Name != name ||
 		snapshot.Version != meta.Version || snapshot.TreeSHA == "" || snapshot.TreeSHA != inst.treeSHA ||
 		enabled && snapshot.GuardPolicies == nil {
@@ -666,18 +697,17 @@ func (m *Manager) swap(ctx context.Context, source string, j swapIntent, enabled
 		work, cancel := m.workContext(ctx, 30*time.Second)
 		defer cancel()
 		a := activation{start: enabled, restore: restore, audit: true}
-		var public []byte
-		if restore {
+		if !restore {
+			a.swap = &j
+			a.snapshot = snapshot
+		} else if m.platformStore() == nil {
 			if on, err := m.readEnabledOption(work, name); err != nil {
 				return err
 			} else if on != enabled {
 				return errors.New("plugin enablement changed before restoration")
 			}
-		} else {
-			a.swap = &j
-			public = snapshot
 		}
-		inst, err := m.loadOne(work, name, &origin, public)
+		inst, err := m.loadOne(work, name, &origin)
 		if err != nil {
 			return err
 		}

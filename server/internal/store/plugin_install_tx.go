@@ -50,3 +50,35 @@ func (m *Mysql) InstallTxState(ctx context.Context, id string) (string, error) {
 	err = tx.QueryRowContext(ctx, "SELECT state FROM plugin_install_tx WHERE id=?"+tx.Engine().LockSQL(), id).Scan(&state)
 	return state, err
 }
+
+// An ordinary activation publishes its ledger ID before BEGIN and updates
+// that row last. A new host can see "verifying" even when the option and
+// metadata are both first inserts, invisible to PostgreSQL locking reads.
+// Managed changes have their own on-disk journals and recovery path.
+func (m *Mysql) settlePluginActivations(ctx context.Context) error {
+	rows, err := m.db.QueryContext(ctx,
+		"SELECT id FROM plugin_install_tx WHERE kind='activate' AND state='verifying' ORDER BY id")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var pending []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		pending = append(pending, id)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	// Wait by primary key only. Never hold ledger locks while acquiring
+	// plugin locks or reuse an earlier repeatable-read snapshot for options.
+	for _, id := range pending {
+		if _, err := m.InstallTxState(ctx, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}

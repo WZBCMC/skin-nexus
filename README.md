@@ -120,7 +120,7 @@ Full feature list: [docs site](https://docs.skin.yimingzhanshen.cn/). Under the 
 | Integrate a launcher | [docs.skin.yimingzhanshen.cn/launcher-api](https://docs.skin.yimingzhanshen.cn/launcher-api) |
 | Browse the knowledge handbook | [docs.skin.yimingzhanshen.cn/handbook](https://docs.skin.yimingzhanshen.cn/handbook/) |
 
-**Status** · The v0.7.0 backend blocks guarded operations during unresolved plugin activation, checks legacy configuration before replacement, verifies renames under lock and orders best-effort Union updates per UUID within each process ([change history](docs/CHANGELOG.md)).
+**Status** · The v0.7.0 backend reconciles pending plugin writes across restarts, keeps guard checks closed during discovery, preserves valid settings during schema repair and orders best-effort Union updates per UUID within each process ([change history](docs/CHANGELOG.md)).
 
 ## Compatibility promise
 
