@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"strconv"
+
+	"skin-nexus/server/internal/dbx"
 )
 
 // Admin user management (P1 管理面余项, 2026-10-23).
@@ -29,28 +31,79 @@ func (m *Mysql) AdminSetPassword(ctx context.Context, uid int64, hash string) er
 }
 
 // DeleteUser removes a user and every credential/session row that would let
-// the account keep working, in one transaction:
+// the account keep working, in one transaction.
 //
-//	web_sessions / ygg_tokens / oidc refresh+access / user_closet /
-//	uuid_map of their players / players / the users row last.
+// Lock the user first, then players before their uuid_map, credentials
+// and closet entries. The user row is removed last.
 //
 // textures.uid (uploaded library files) and audit_log.actor_uid are
 // deliberately KEPT — shared-library + audit-history semantics (legacy had
 // no cascades either; orphan visibility beats silent data loss).
 // ygg_join_sessions has no uid column (120s TTL, unusable once tokens die).
 func (m *Mysql) DeleteUser(ctx context.Context, uid int64) error {
-	var one int
-	if err := m.db.QueryRowContext(ctx, `SELECT id FROM users WHERE id = ?`, uid).Scan(&one); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
+	_, err := m.DeleteUserReturningProfiles(ctx, uid)
+	return err
+}
+
+// DeleteUserReturningProfiles captures the Union retirements at deletion,
+// excluding transfers and including any remap that committed first.
+func (m *Mysql) DeleteUserReturningProfiles(ctx context.Context, uid int64) ([][2]string, error) {
+	var retired [][2]string
+	err := m.identityTx(ctx, func(tx *dbx.Tx) error {
+		if err := deleteUserTx(ctx, tx, uid, &retired); err != nil {
+			return err
 		}
+		keys := make([]string, len(retired))
+		for i, p := range retired {
+			keys[i] = p[0]
+		}
+		m.reserveProfiles(ctx, keys...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return retired, nil
+}
+
+func deleteUserTx(ctx context.Context, tx *dbx.Tx, uid int64, retired *[][2]string) error {
+	if err := lockUser(ctx, tx, uid); err != nil {
 		return err
 	}
-	tx, err := m.db.BeginTx(ctx, nil)
+	// A rename of a later player can need the first player's unique name.
+	// Finish locking the entire set before removing any index entries.
+	var locked []int64
+	names := make(map[int64]string)
+	if err := visitReferences(ctx, tx, "SELECT id FROM players WHERE uid=?", func(pid int64) error {
+		var name string
+		err := tx.QueryRowContext(ctx, "SELECT name FROM players WHERE id=? AND uid=?"+tx.Engine().LockSQL(), pid, uid).Scan(&name)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		locked = append(locked, pid)
+		names[pid] = name
+		return nil
+	}, uid); err != nil {
+		return err
+	}
+	profiles, err := deletePlayerMappings(ctx, tx, names)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	if retired != nil {
+		*retired = profiles
+	}
+	for _, pid := range locked {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM players WHERE id=?", pid); err != nil {
+			return err
+		}
+	}
+	if err := clearClosetRefs(ctx, tx, "user_uid", uid); err != nil {
+		return err
+	}
 	stmts := []struct {
 		q    string
 		args []any
@@ -66,9 +119,6 @@ func (m *Mysql) DeleteUser(ctx context.Context, uid int64) error {
 		// engine-specific CAST(int AS CHAR) is needed (PostgreSQL/SQLite reject
 		// that spelling and compare text to an integer otherwise).
 		{`DELETE FROM oidc_auth_requests WHERE subject = ?`, []any{strconv.FormatInt(uid, 10)}},
-		{`DELETE FROM user_closet WHERE user_uid = ?`, []any{uid}},
-		{`DELETE FROM uuid_map WHERE player_id IN (SELECT id FROM players WHERE uid = ?)`, []any{uid}},
-		{`DELETE FROM players WHERE uid = ?`, []any{uid}},
 		{`DELETE FROM users WHERE id = ?`, []any{uid}},
 	}
 	for _, s := range stmts {
@@ -76,5 +126,5 @@ func (m *Mysql) DeleteUser(ctx context.Context, uid int64) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
