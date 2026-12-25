@@ -88,7 +88,7 @@ func TestPluginCommitRecovery(t *testing.T) {
 			m := start()
 			defer func() { m.Close() }()
 			const v1 = `{"name":"sample","version":"1.0.0","hookApi":2,"entrypoint":"index.js","permissions":["config","store:docs","store:kv"],"store":{"schemaVersion":1,"collections":{"rows":{}}},"config":{"schema":{"type":"object","required":["title"],"properties":{"title":{"type":"string"}}}}}`
-			if err := db.UpsertPluginMeta(ctx, store.PluginMeta{Name: "sample", Config: []byte(`{"title":"original"}`)}); err != nil {
+			if err := db.UpsertPluginMeta(ctx, store.PluginMeta{Name: "sample", Version: "1.0.0", Manifest: []byte(v1), Config: []byte(`{"title":"original"}`)}); err != nil {
 				t.Fatal(err)
 			}
 			opts := plugin.InstallOptions{AcceptUnverified: true, Consent: true}

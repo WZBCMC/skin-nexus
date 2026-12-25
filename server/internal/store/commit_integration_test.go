@@ -106,7 +106,7 @@ func TestIntegrationRenameAfterRemap(t *testing.T) {
 	var result PlayerRename
 	go func() {
 		var err error
-		result, err = s.RenameOwnedPlayerReturningProfile(ctx, pid, uid, "After")
+		result, err = s.RenameOwnedPlayerReturningProfile(ctx, pid, uid, "Before", "After")
 		done <- err
 	}()
 	waitIdentityWriter(t, ctx, s, done, 2)

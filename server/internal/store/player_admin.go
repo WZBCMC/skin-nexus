@@ -89,18 +89,22 @@ func (m *Mysql) AdminPlayers(ctx context.Context, q string, uidFilter int64, pag
 // (its PK) follows, keeping the identity stable across renames. A name
 // collision on either table → ErrDuplicate (rolled back as one tx).
 func (m *Mysql) AdminRenamePlayer(ctx context.Context, pid int64, newName string) error {
-	_, err := m.renamePlayer(ctx, pid, 0, newName)
+	_, err := m.renamePlayer(ctx, pid, 0, nil, newName)
 	return err
 }
 
 // RenameOwnedPlayer serializes with account deletion and rechecks the owner
 // seen by the caller before guards or validation ran.
 func (m *Mysql) RenameOwnedPlayer(ctx context.Context, pid, uid int64, newName string) error {
-	_, err := m.RenameOwnedPlayerReturningProfile(ctx, pid, uid, newName)
+	if uid <= 0 {
+		return ErrNotFound
+	}
+	_, err := m.renamePlayer(ctx, pid, uid, nil, newName)
 	return err
 }
 
 var ErrPlayerUUIDDrift = errors.New("store: UUID changed during rename")
+var ErrPlayerNameChanged = errors.New("store: player name changed before rename")
 
 type PlayerRename struct {
 	PreviousName string
@@ -108,18 +112,19 @@ type PlayerRename struct {
 }
 
 // RenameOwnedPlayerReturningProfile returns one committed snapshot for the
-// response, audit and Union. A guard may have run before a concurrent remap.
-func (m *Mysql) RenameOwnedPlayerReturningProfile(ctx context.Context, pid, uid int64, newName string) (PlayerRename, error) {
+// response, audit and Union. A concurrent remap is allowed. Changing the
+// old name invalidates the approval, even on case-insensitive databases.
+func (m *Mysql) RenameOwnedPlayerReturningProfile(ctx context.Context, pid, uid int64, expectedOldName, newName string) (PlayerRename, error) {
 	if uid <= 0 {
 		return PlayerRename{}, ErrNotFound
 	}
-	return m.renamePlayer(ctx, pid, uid, newName)
+	return m.renamePlayer(ctx, pid, uid, &expectedOldName, newName)
 }
 
-func (m *Mysql) renamePlayer(ctx context.Context, pid, owner int64, newName string) (PlayerRename, error) {
+func (m *Mysql) renamePlayer(ctx context.Context, pid, owner int64, expectedOldName *string, newName string) (PlayerRename, error) {
 	var result PlayerRename
 	err := m.identityTx(ctx, func(tx *dbx.Tx) error {
-		return m.renamePlayerTx(ctx, tx, pid, owner, newName, &result)
+		return m.renamePlayerTx(ctx, tx, pid, owner, expectedOldName, newName, &result)
 	})
 	if err != nil {
 		return PlayerRename{}, err
@@ -127,7 +132,7 @@ func (m *Mysql) renamePlayer(ctx context.Context, pid, owner int64, newName stri
 	return result, nil
 }
 
-func (m *Mysql) renamePlayerTx(ctx context.Context, tx *dbx.Tx, pid, owner int64, newName string, result *PlayerRename) error {
+func (m *Mysql) renamePlayerTx(ctx context.Context, tx *dbx.Tx, pid, owner int64, expectedOldName *string, newName string, result *PlayerRename) error {
 	if owner != 0 {
 		if err := lockUser(ctx, tx, owner); err != nil {
 			return err
@@ -140,6 +145,9 @@ func (m *Mysql) renamePlayerTx(ctx context.Context, tx *dbx.Tx, pid, owner int64
 	}
 	if err != nil {
 		return err
+	}
+	if expectedOldName != nil && result.PreviousName != *expectedOldName {
+		return ErrPlayerNameChanged
 	}
 	mappings, err := lockPlayerMappings(ctx, tx, []int64{pid})
 	if err != nil {
@@ -191,6 +199,9 @@ func (m *Mysql) renamePlayerTx(ctx context.Context, tx *dbx.Tx, pid, owner int64
 	}
 	if result.Player.UUID != uuid {
 		return ErrPlayerUUIDDrift
+	}
+	if uuid != "" {
+		m.reserveProfiles(ctx, uuid)
 	}
 	return nil
 }
@@ -270,6 +281,9 @@ func (m *Mysql) deletePlayer(ctx context.Context, pid, owner int64) (string, str
 	err := m.identityTx(ctx, func(tx *dbx.Tx) error {
 		var err error
 		uuid, name, err = deletePlayerTx(ctx, tx, pid, owner)
+		if err == nil && uuid != "" {
+			m.reserveProfiles(ctx, uuid)
+		}
 		return err
 	})
 	if err != nil {

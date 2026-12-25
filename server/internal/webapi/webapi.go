@@ -214,7 +214,7 @@ func writeAccountErr(w http.ResponseWriter, err *account.Error) {
 // The queue owns accepted work. A synchronous rejection still uses the
 // originating caller's remaining budget. Keep the literal
 // InsertAudit actions in each caller for the bilingual audit inventory.
-func (b *Backend) announceProfile(ctx context.Context, send func(context.Context) error, failed func(context.Context, error)) {
+func (b *Backend) announceProfile(ctx context.Context, uuid string, send func(context.Context) error, failed func(context.Context, error)) {
 	report := func(parent context.Context, err error) {
 		budget := 2 * time.Second
 		if deadline, ok := parent.Deadline(); ok {
@@ -225,7 +225,7 @@ func (b *Backend) announceProfile(ctx context.Context, send func(context.Context
 		defer cancel()
 		failed(ctx, err)
 	}
-	if !b.UnionTasks.TryGo(func(parent context.Context) {
+	if !b.UnionTasks.TryGoOrdered([]string{uuid}, func(parent context.Context) {
 		ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 		err := send(ctx)
 		cancel()
@@ -244,7 +244,7 @@ func (b *Backend) SyncProfileCreate(ctx context.Context, uuid, name string) {
 	if !out.Enabled() {
 		return
 	}
-	b.announceProfile(ctx, func(ctx context.Context) error { return out.SyncProfileCreate(ctx, uuid, name) }, func(audit context.Context, err error) {
+	b.announceProfile(ctx, uuid, func(ctx context.Context) error { return out.SyncProfileCreate(ctx, uuid, name) }, func(audit context.Context, err error) {
 		b.Store.InsertAudit(audit, 0, "union_sync_create_failed",
 			map[string]interface{}{"uuid": uuid, "name": name, "error": err.Error()})
 		slog.Warn("union sync create failed", "uuid", uuid, "name", name, "error", err)
@@ -257,7 +257,7 @@ func (b *Backend) SyncProfileRename(ctx context.Context, uuid, name string) {
 	if !out.Enabled() {
 		return
 	}
-	b.announceProfile(ctx, func(ctx context.Context) error { return out.SyncProfileRename(ctx, uuid, name) }, func(audit context.Context, err error) {
+	b.announceProfile(ctx, uuid, func(ctx context.Context) error { return out.SyncProfileRename(ctx, uuid, name) }, func(audit context.Context, err error) {
 		b.Store.InsertAudit(audit, 0, "union_sync_rename_failed",
 			map[string]interface{}{"uuid": uuid, "name": name, "error": err.Error()})
 		slog.Warn("union sync rename failed", "uuid", uuid, "name", name, "error", err)
@@ -271,7 +271,11 @@ func (b *Backend) SyncDeletedAccount(uid int64, players [][2]string) {
 	if len(players) == 0 || !unionOut.Enabled() {
 		return
 	}
-	if !b.UnionTasks.TryGo(func(parent context.Context) {
+	keys := make([]string, len(players))
+	for i, p := range players {
+		keys[i] = p[0]
+	}
+	if !b.UnionTasks.TryGoOrdered(keys, func(parent context.Context) {
 		for _, p := range players {
 			if parent.Err() != nil {
 				slog.Warn("union sync delete interrupted", "uid", uid)
@@ -303,7 +307,7 @@ func (b *Backend) SyncProfileDelete(ctx context.Context, uuid, name string) {
 	if !out.Enabled() {
 		return
 	}
-	b.announceProfile(ctx, func(ctx context.Context) error { return out.SyncProfileDelete(ctx, uuid) }, func(audit context.Context, err error) {
+	b.announceProfile(ctx, uuid, func(ctx context.Context) error { return out.SyncProfileDelete(ctx, uuid) }, func(audit context.Context, err error) {
 		b.Store.InsertAudit(audit, 0, "union_sync_delete_failed",
 			map[string]interface{}{"uuid": uuid, "name": name, "error": err.Error()})
 		slog.Warn("union sync delete failed", "uuid", uuid, "name", name, "error", err)

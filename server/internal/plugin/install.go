@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -244,13 +245,22 @@ func (m *Manager) currentOrigin(ctx context.Context, name string) (bundleOrigin,
 		if err != nil {
 			return bundleOrigin{}, err
 		}
-		if ok && (meta.Checksum != "" || meta.Trust != "" || meta.Signer != "") {
+		var snapshot storedManifest
+		if !ok || json.Unmarshal(meta.Manifest, &snapshot) != nil || snapshot.Name != name ||
+			snapshot.Version != meta.Version || snapshot.TreeSHA != tree {
+			return blocked, nil
+		}
+		if meta.Checksum != "" || meta.Trust != "" || meta.Signer != "" {
 			o, err := m.managedOrigin(name, meta)
 			if err != nil || o.TreeSHA != tree {
 				return blocked, nil
 			}
 			return o, nil
 		}
+		if meta.Source != "manual" {
+			return blocked, nil
+		}
+		return bundleOrigin{Name: name, Version: meta.Version, Source: meta.Source, TreeSHA: tree}, nil
 	} else {
 		var o bundleOrigin
 		if err := readRecord(m.swapPath("origins", name), &o); err == nil {

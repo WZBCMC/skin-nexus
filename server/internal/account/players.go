@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"skin-nexus/server/internal/i18n"
 	"skin-nexus/server/internal/plugin"
 	"skin-nexus/server/internal/siteurl"
 	"skin-nexus/server/internal/store"
@@ -122,7 +123,9 @@ func (s *Service) CreatePlayer(ctx context.Context, uid int64, name string, meta
 	if err := s.Store.ValidatePlayerName(ctx, name); err != nil {
 		return PlayerView{}, false, errDomain(CodeInvalidName, err)
 	}
-	pid, uuid, err := s.Store.CreatePlayerWithLimit(ctx, uid, name, s.MaxChars)
+	write, published := store.OrderProfileCommit(ctx)
+	defer published()
+	pid, uuid, err := s.Store.CreatePlayerWithLimit(write, uid, name, s.MaxChars)
 	if errors.Is(err, store.ErrPlayerLimit) {
 		return PlayerView{}, false, errf(CodeLimit, "player limit reached", err)
 	}
@@ -135,14 +138,15 @@ func (s *Service) CreatePlayer(ctx context.Context, uid int64, name string, meta
 		}
 		return PlayerView{}, false, errf(CodeInternal, "could not create the player", err)
 	}
+	if s.UnionCreate != nil {
+		s.UnionCreate(ctx, uuid, name)
+	}
+	published()
 	s.audit(ctx, uid, meta, "", "plugin_player_create", map[string]any{"pid": pid, "name": name})
 	if s.EmitEvent != nil {
 		s.EmitEvent(ctx, "player.added", plugin.EventPayload{
 			UserID: uid, PlayerID: pid, PlayerName: name, UUID: uuid, IP: meta.IP,
 		})
-	}
-	if s.UnionCreate != nil {
-		s.UnionCreate(ctx, uuid, name)
 	}
 	v, e := s.PlayerView(ctx, uid, pid)
 	return v, true, e
@@ -169,8 +173,13 @@ func (s *Service) RenamePlayer(ctx context.Context, uid, pid int64, name string,
 	}); ge != nil {
 		return PlayerView{}, false, ge
 	}
-	rename, err := s.Store.RenameOwnedPlayerReturningProfile(ctx, pid, uid, name)
+	write, published := store.OrderProfileCommit(ctx)
+	defer published()
+	rename, err := s.Store.RenameOwnedPlayerReturningProfile(write, pid, uid, p.Name, name)
 	if err != nil {
+		if errors.Is(err, store.ErrPlayerNameChanged) {
+			return PlayerView{}, false, errf(i18n.MsgConflict, "player name changed, retry the rename", err)
+		}
 		if errors.Is(err, store.ErrDuplicate) {
 			return PlayerView{}, false, errf(CodeNameTaken, "player name already taken", err)
 		}
@@ -179,6 +188,10 @@ func (s *Service) RenamePlayer(ctx context.Context, uid, pid int64, name string,
 		}
 		return PlayerView{}, false, errf(CodeInternal, "could not rename the player", err)
 	}
+	if s.UnionRename != nil && rename.Player.UUID != "" {
+		s.UnionRename(ctx, rename.Player.UUID, rename.Player.Name)
+	}
+	published()
 	s.audit(ctx, uid, meta, "player_rename_self", "plugin_player_rename", map[string]any{
 		"pid": pid, "name": name, "oldName": rename.PreviousName,
 	})
@@ -188,9 +201,6 @@ func (s *Service) RenamePlayer(ctx context.Context, uid, pid int64, name string,
 			Data: map[string]any{"oldName": rename.PreviousName},
 		})
 	}
-	if s.UnionRename != nil && rename.Player.UUID != "" {
-		s.UnionRename(ctx, rename.Player.UUID, rename.Player.Name)
-	}
 	return s.view(s.playerRow(ctx, rename.Player)), true, nil
 }
 
@@ -198,13 +208,19 @@ func (s *Service) DeletePlayer(ctx context.Context, uid, pid int64, meta CallMet
 	if e := s.ensure(); e != nil {
 		return e
 	}
-	uuid, name, err := s.Store.DeleteOwnedPlayer(ctx, pid, uid)
+	write, published := store.OrderProfileCommit(ctx)
+	defer published()
+	uuid, name, err := s.Store.DeleteOwnedPlayer(write, pid, uid)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return s.ownershipError()
 		}
 		return errf(CodeInternal, "delete failed", err)
 	}
+	if s.UnionRetire != nil {
+		s.UnionRetire(ctx, uuid, name)
+	}
+	published()
 	s.audit(ctx, uid, meta, "player_delete_self", "plugin_player_delete", map[string]any{
 		"pid": pid, "name": name, "uuid": uuid,
 	})
@@ -212,14 +228,6 @@ func (s *Service) DeletePlayer(ctx context.Context, uid, pid int64, meta CallMet
 		s.EmitEvent(ctx, "player.deleted", plugin.EventPayload{
 			UserID: uid, PlayerID: pid, PlayerName: name, UUID: uuid, IP: meta.IP,
 		})
-	}
-	// Retirement travels too, and from here rather than only from the admin
-	// panel: the reference announces on PlayerWillBeDeleted, which fires for a
-	// player its owner deletes. Nothing reaps the hub's copy later — no
-	// scheduled reconciliation exists on either side — so skipping this leg
-	// leaves a name published under our backend code forever.
-	if s.UnionRetire != nil {
-		s.UnionRetire(ctx, uuid, name)
 	}
 	return nil
 }

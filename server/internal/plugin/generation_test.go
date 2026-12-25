@@ -245,7 +245,7 @@ func TestLegacySecretImportedBeforeReplacingFailedPlugin(t *testing.T) {
 	}
 	value := txID()
 	raw := fmt.Appendf(nil, `{"group":{"key":%q},"label":"old"}`, value)
-	if err := st.SetPluginConfig(ctx, "demo", raw); err != nil {
+	if err := st.UpsertPluginMeta(ctx, PluginMetaRecord{Name: "demo", Version: "1.0.0", Manifest: []byte(manifest), Config: raw}); err != nil {
 		t.Fatal(err)
 	}
 	m := NewHost(RuntimeConfig{Dir: root, Store: st, SecretBox: box})

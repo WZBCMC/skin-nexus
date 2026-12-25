@@ -3,6 +3,8 @@ package account
 import (
 	"context"
 	"errors"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +12,148 @@ import (
 	"skin-nexus/server/internal/plugin"
 	"skin-nexus/server/internal/store"
 )
+
+func TestGateRenameSnapshot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	svc, calls := newUnionSyncService(t)
+	uid, err := svc.Store.CreateUser(ctx, "owner@example.test", "owner", "x", 2, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, uuid, err := svc.Store.CreatePlayer(ctx, uid, "Before")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, resume := make(chan struct{}), make(chan struct{})
+	var checked string
+	var events, audits []string
+	svc.CheckGuard = func(ctx context.Context, kind string, p plugin.EventPayload) error {
+		if kind != "player.rename.check" {
+			return errors.New("unexpected guard")
+		}
+		old := p.Data["oldName"].(string)
+		if old == "Frozen" {
+			return errors.New("renaming frozen player denied")
+		}
+		if p.PlayerName == "Later" {
+			checked = old
+			close(entered)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}
+	svc.EmitEvent = func(_ context.Context, kind string, p plugin.EventPayload) {
+		events = append(events, kind+" "+p.Data["oldName"].(string)+" "+p.PlayerName)
+	}
+	svc.Audit = func(_ context.Context, _ int64, action string, d map[string]any) {
+		audits = append(audits, action+" "+d["oldName"].(string)+" "+d["name"].(string))
+	}
+	done := make(chan *Error, 1)
+	go func() { _, _, e := svc.RenamePlayer(ctx, uid, pid, "Later", CallMeta{}); done <- e }()
+	select {
+	case <-entered:
+	case e := <-done:
+		t.Fatal("guard skipped", e)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if _, changed, e := svc.RenamePlayer(ctx, uid, pid, "Frozen", CallMeta{}); e != nil || !changed {
+		t.Fatal(e)
+	}
+	if _, changed, e := svc.RenamePlayer(ctx, uid, pid, "Later", CallMeta{}); e == nil || e.Code != CodeForbidden || changed {
+		t.Fatal("control allowed", e)
+	}
+	close(resume)
+	e := <-done
+	if checked != "Before" || e == nil || !errors.Is(e, store.ErrPlayerNameChanged) || e.Status() != http.StatusConflict {
+		t.Fatal(checked, e)
+	}
+	p, err := svc.Store.PlayerByID(ctx, pid)
+	if err != nil || p.Name != "Frozen" || p.UUID != uuid {
+		t.Fatal(p, err)
+	}
+	if !slices.Equal(events, []string{"player.renamed Before Frozen"}) ||
+		!slices.Equal(audits, []string{"player_rename_self Before Frozen"}) ||
+		!slices.Equal(*calls, []string{"rename " + uuid + " Frozen"}) {
+		t.Fatal(events, audits, *calls)
+	}
+}
+
+// Delay the first producer after COMMIT and before queue admission. The
+// second SQL mutation must still finish, but its callback must wait.
+func TestRenamePublicationFollowsCommit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	svc, _ := newUnionSyncService(t)
+	uid, err := svc.Store.CreateUser(ctx, "sequence@example.test", "owner", "x", 2, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, _, err := svc.Store.CreatePlayer(ctx, uid, "Before")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	submitted := make(chan string, 2)
+	svc.UnionRename = func(ctx context.Context, _, name string) {
+		if name == "First" {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return
+			}
+		}
+		submitted <- name
+	}
+	done := make(chan *Error, 2)
+	rename := func(name string) {
+		_, _, e := svc.RenamePlayer(ctx, uid, pid, name, CallMeta{})
+		done <- e
+	}
+	go rename("First")
+	select {
+	case <-entered:
+	case e := <-done:
+		t.Fatal("missed callback", e)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	go rename("Second")
+	for {
+		p, err := svc.Store.PlayerByID(ctx, pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Name == "Second" {
+			break
+		}
+		select {
+		case e := <-done:
+			t.Fatal("unexpected completion", e)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if len(submitted) != 0 {
+		t.Fatal("callback overtook earlier commit")
+	}
+	close(release)
+	for range 2 {
+		if e := <-done; e != nil {
+			t.Fatal(e)
+		}
+	}
+	if len(submitted) != 2 || <-submitted != "First" || <-submitted != "Second" {
+		t.Fatal("wrong callback order")
+	}
+}
 
 func TestReviewRenameRemap(t *testing.T) {
 	for _, again := range []bool{false, true} {

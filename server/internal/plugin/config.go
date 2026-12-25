@@ -16,12 +16,11 @@ import (
 // only what the generated admin form and runtime can validate identically;
 // exotic JSON Schema keywords are rejected by parseConfigSchema.
 type ConfigSchema struct {
-	Raw       json.RawMessage
-	Fields    []*ConfigField
-	ByName    map[string]*ConfigField
-	Order     []string
-	secrets   []secretField
-	ambiguous []secretField // historical declarations only, never used by a VM
+	Raw     json.RawMessage
+	Fields  []*ConfigField
+	ByName  map[string]*ConfigField
+	Order   []string
+	secrets []secretField
 }
 
 type ConfigField struct {
@@ -55,12 +54,6 @@ func (e *ConfigError) Error() string {
 }
 
 func parseConfigSchema(raw json.RawMessage) (*ConfigSchema, error) {
-	return decodeConfigSchema(raw, false)
-}
-
-// Historical mode is for inspecting stored values before replacement only.
-// Validation at the package, VM and admin boundaries always uses strict mode.
-func decodeConfigSchema(raw json.RawMessage, historical bool) (*ConfigSchema, error) {
 	if len(raw) == 0 {
 		return nil, fmt.Errorf("config schema is empty")
 	}
@@ -96,7 +89,7 @@ func decodeConfigSchema(raw json.RawMessage, historical bool) (*ConfigSchema, er
 		s.ByName[name] = f
 		s.Order = append(s.Order, name)
 	}
-	if err := s.indexSecrets(nil, s.Fields, historical); err != nil {
+	if err := s.indexSecrets(nil, s.Fields); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -510,40 +503,36 @@ type secretField struct {
 	name, key string
 }
 
-func (s *ConfigSchema) indexSecrets(parents []string, fields []*ConfigField, historical bool) error {
+func secretAt(parents []string, name string) secretField {
+	f := secretField{parents: append([]string(nil), parents...), name: name, key: name}
+	if len(parents) > 0 {
+		encoded, _ := json.Marshal(append(parents, name))
+		f.key = fmt.Sprintf("%s%x", nestedPrefix, sha256.Sum256(encoded))
+	}
+	return f
+}
+
+func (s *ConfigSchema) indexSecrets(parents []string, fields []*ConfigField) error {
 	var siblings []secretField
 	for _, f := range fields {
-		path := append(parents, f.Name)
-		if f.Secret || f.sensitiveItems {
-			if f.sensitiveItems && !historical {
-				return fmt.Errorf("config field %q: array items cannot be secrets", f.Name)
-			}
-			key := f.Name
-			if len(parents) > 0 {
-				encoded, _ := json.Marshal(path)
-				key = fmt.Sprintf("%s%x", nestedPrefix, sha256.Sum256(encoded))
-			} else if strings.HasPrefix(strings.ToLower(key), nestedPrefix) {
-				return fmt.Errorf("config field %q: reserved secret key", key)
-			}
-			field := secretField{parents: append([]string(nil), parents...), name: f.Name, key: key}
-			if f.sensitiveItems {
-				s.ambiguous = append(s.ambiguous, field)
-				continue
+		if f.sensitiveItems {
+			return fmt.Errorf("config field %q: array items cannot be secrets", f.Name)
+		}
+		if f.Secret {
+			if len(parents) == 0 && strings.HasPrefix(strings.ToLower(f.Name), nestedPrefix) {
+				return fmt.Errorf("config field %q: reserved secret key", f.Name)
 			}
 			for _, other := range siblings {
 				if strings.EqualFold(other.name, f.Name) {
-					if !historical {
-						return fmt.Errorf("secret fields %q and %q differ only in case", other.name, f.Name)
-					}
-					s.ambiguous = append(s.ambiguous, other, field)
-					break
+					return fmt.Errorf("secret fields %q and %q differ only in case", other.name, f.Name)
 				}
 			}
+			field := secretAt(parents, f.Name)
 			siblings = append(siblings, field)
 			s.secrets = append(s.secrets, field)
 		} else if len(f.Properties) > 0 {
 			before := len(s.secrets)
-			if err := s.indexSecrets(path, f.Properties, historical); err != nil {
+			if err := s.indexSecrets(append(parents, f.Name), f.Properties); err != nil {
 				return err
 			}
 			if before != len(s.secrets) && f.Default != nil {
@@ -573,12 +562,16 @@ func (f secretField) parent(values map[string]any, create bool) map[string]any {
 
 // Drop only empty ancestor objects on the way out. Unrelated settings,
 // including siblings waiting for their own secret import, stay intact.
-func (f secretField) removeEmptyPath(values map[string]any) {
+func (f secretField) removeEmptyPath(values map[string]any) bool {
+	changed := false
 	for {
 		obj := f.parent(values, false)
-		delete(obj, f.name)
+		if _, exists := obj[f.name]; exists {
+			delete(obj, f.name)
+			changed = true
+		}
 		if len(obj) > 0 || len(f.parents) == 0 {
-			return
+			return changed
 		}
 		last := len(f.parents) - 1
 		f.name, f.parents = f.parents[last], f.parents[:last]

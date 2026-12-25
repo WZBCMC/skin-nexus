@@ -188,7 +188,9 @@ func (b *Backend) handleUserDelete(w http.ResponseWriter, r *http.Request) {
 		writeGuard(w, reason)
 		return
 	}
-	players, err := b.Store.DeleteUserReturningProfiles(r.Context(), id)
+	write, published := store.OrderProfileCommit(r.Context())
+	defer published()
+	players, err := b.Store.DeleteUserReturningProfiles(write, id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErrCode(w, http.StatusNotFound, "user not found", i18n.MsgUserNotFound)
 		return
@@ -196,10 +198,11 @@ func (b *Backend) handleUserDelete(w http.ResponseWriter, r *http.Request) {
 		writeErrCode(w, http.StatusInternalServerError, "delete failed", i18n.MsgInternal)
 		return
 	}
-	b.Store.InsertAudit(r.Context(), actorUID(r), "admin_user_delete", map[string]any{"target": id})
 	if b.OnUserDeleted != nil {
 		b.OnUserDeleted(id, players) // async inside the hook; never blocks this response
 	}
+	published()
+	b.Store.InsertAudit(r.Context(), actorUID(r), "admin_user_delete", map[string]any{"target": id})
 	if b.OnUserLifecycle != nil {
 		b.OnUserLifecycle(r.Context(), plugin.UserLifecycleEvent{Kind: "deleted", UserID: id})
 	}

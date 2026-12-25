@@ -170,12 +170,13 @@ func TestRejectedUnionAuditUsesMutationDeadline(t *testing.T) {
 	// before the production continuation attempts its failure audit.
 	var held *sql.Conn
 	var before int64
-	svc := &account.Service{Store: db, UnionRetire: b.SyncProfileDelete, EmitEvent: func(ctx context.Context, _ string, _ plugin.EventPayload) {
+	svc := &account.Service{Store: db, UnionRetire: func(ctx context.Context, uuid, name string) {
 		held, err = db.DB().Conn(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		before = db.DB().Stats().WaitCount
+		b.SyncProfileDelete(ctx, uuid, name)
 	}}
 	defer func() {
 		if held != nil {

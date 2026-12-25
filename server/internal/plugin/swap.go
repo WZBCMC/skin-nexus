@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 )
@@ -26,8 +28,16 @@ type bundleOrigin struct {
 }
 
 func treeSHA(dir string) (string, error) {
+	hash, _, err := inspectTree(dir, "")
+	return hash, err
+}
+
+// Capture the entrypoint in the same pass that verifies the tree. Opening
+// the path again after a SQL read could execute a different manual edit.
+func inspectTree(dir, entrypoint string) (string, []byte, error) {
 	h := sha256.New()
 	var total int64
+	var script []byte
 	files := 0
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -50,21 +60,37 @@ func treeSHA(dir string) (string, error) {
 		}
 		defer f.Close()
 		content := sha256.New()
-		n, err := io.Copy(content, io.LimitReader(f, maxZipEntryBytes+1))
+		var dest io.Writer = content
+		limit := int64(maxZipEntryBytes)
+		var source bytes.Buffer
+		if path == entrypoint {
+			dest = io.MultiWriter(content, &source)
+			limit = maxScriptBytes
+		}
+		n, err := io.Copy(dest, io.LimitReader(f, limit+1))
 		if err != nil {
 			return err
 		}
 		total += n
-		if n > maxZipEntryBytes || total > maxZipTotalBytes {
+		if n > limit || total > maxZipTotalBytes {
 			return ErrDigestMismatch
+		}
+		if path == entrypoint {
+			script = source.Bytes()
+			if script == nil {
+				script = []byte{}
+			}
 		}
 		fmt.Fprintf(h, "%s\x00%x\n", filepath.ToSlash(rel), content.Sum(nil))
 		return nil
 	})
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	if entrypoint != "" && script == nil {
+		return "", nil, ErrDigestMismatch
+	}
+	return hex.EncodeToString(h.Sum(nil)), script, nil
 }
 
 func (o bundleOrigin) verify(name, version, dir string) error {
@@ -140,6 +166,59 @@ func (m *Manager) managedOrigin(name string, meta PluginMetaRecord) (bundleOrigi
 		return bundleOrigin{}, ErrDigestMismatch
 	}
 	return o, nil
+}
+
+// MySQL may reorder object members inside raw config and form schemas.
+// Compare the decoded fields without rounding large integers to float64.
+func manifestFields(m Manifest) (map[string]any, error) {
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var fields map[string]any
+	err = dec.Decode(&fields)
+	return fields, err
+}
+
+// Restoration skips the usual metadata write. Require the exact generation
+// that wrote the row before executing any of its code, including top-level JS.
+func (m *Manager) verifyRestore(ctx context.Context, inst *instance, enabled bool) error {
+	st := m.platformStore()
+	if st == nil {
+		return nil
+	}
+	name := inst.info.Name
+	meta, ok, err := st.GetPluginMeta(ctx, name)
+	if err != nil {
+		return err
+	}
+	want := "disabled"
+	if enabled {
+		want = "enabled"
+	}
+	origin := bundleOrigin{Name: name, Version: inst.info.Version, Source: inst.source,
+		Trust: inst.trust, Signer: inst.signer, Checksum: inst.checksum}
+	var snapshot storedManifest
+	if !ok || !origin.matches(meta) || meta.State != want ||
+		json.Unmarshal(meta.Manifest, &snapshot) != nil || snapshot.Name != name ||
+		snapshot.Version != meta.Version || snapshot.TreeSHA == "" || snapshot.TreeSHA != inst.treeSHA ||
+		enabled && snapshot.GuardPolicies == nil {
+		return ErrDigestMismatch
+	}
+	// The manifest was parsed before the directory walk. Bind that parsed
+	// entrypoint and permission set to the same persisted generation too.
+	declared, err := manifestFields(inst.info.Manifest)
+	if err != nil {
+		return err
+	}
+	committed, err := manifestFields(snapshot.Manifest)
+	if err != nil || !reflect.DeepEqual(declared, committed) {
+		return ErrDigestMismatch
+	}
+	inst.guardPolicies = snapshot.GuardPolicies
+	return nil
 }
 
 var errSwapUncertain = errors.New("plugin activation outcome unknown; recovery required")
@@ -420,7 +499,7 @@ func (m *Manager) recoverSwap(ctx context.Context, name string) error {
 	if j.Tracked || j.Marker || (!previousInPlace && targetErr == nil) {
 		committed, err := m.swapCommitted(ctx, j)
 		if err != nil {
-			return err
+			return errors.Join(errSwapUncertain, err)
 		}
 		if committed {
 			if err := j.Incoming.verify(name, j.Incoming.Version, target); err != nil {
@@ -588,7 +667,13 @@ func (m *Manager) swap(ctx context.Context, source string, j swapIntent, enabled
 		defer cancel()
 		a := activation{start: enabled, restore: restore, audit: true}
 		var public []byte
-		if !restore {
+		if restore {
+			if on, err := m.readEnabledOption(work, name); err != nil {
+				return err
+			} else if on != enabled {
+				return errors.New("plugin enablement changed before restoration")
+			}
+		} else {
 			a.swap = &j
 			public = snapshot
 		}
@@ -604,13 +689,13 @@ func (m *Manager) swap(ctx context.Context, source string, j swapIntent, enabled
 	}
 	if err := load(incoming, false); err != nil {
 		if errors.Is(err, errSwapUncertain) {
-			m.publishFailure(name, failedInstance(name, err), enabled)
+			m.publishFailure(name, err, enabled)
 			return err
 		}
 		failure := fmt.Errorf("plugin activation failed: %w", err)
 		if err := restoreTrees(); err != nil {
 			failure = errors.Join(failure, err)
-			m.publishFailure(name, failedInstance(name, failure), enabled)
+			m.publishFailure(name, failure, enabled)
 			return failure
 		}
 		if j.Previous != nil {
@@ -621,7 +706,7 @@ func (m *Manager) swap(ctx context.Context, source string, j swapIntent, enabled
 			}
 		}
 		if enabled || j.Previous != nil {
-			m.publishFailure(name, failedInstance(name, failure), enabled)
+			m.publishFailure(name, failure, enabled)
 		}
 		return errors.Join(failure, m.clearPending(j))
 	}

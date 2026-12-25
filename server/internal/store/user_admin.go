@@ -50,7 +50,15 @@ func (m *Mysql) DeleteUser(ctx context.Context, uid int64) error {
 func (m *Mysql) DeleteUserReturningProfiles(ctx context.Context, uid int64) ([][2]string, error) {
 	var retired [][2]string
 	err := m.identityTx(ctx, func(tx *dbx.Tx) error {
-		return deleteUserTx(ctx, tx, uid, &retired)
+		if err := deleteUserTx(ctx, tx, uid, &retired); err != nil {
+			return err
+		}
+		keys := make([]string, len(retired))
+		for i, p := range retired {
+			keys[i] = p[0]
+		}
+		m.reserveProfiles(ctx, keys...)
+		return nil
 	})
 	if err != nil {
 		return nil, err

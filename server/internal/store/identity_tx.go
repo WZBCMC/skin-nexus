@@ -33,6 +33,15 @@ func (m *Mysql) identityTx(ctx context.Context, fn func(*dbx.Tx) error) error {
 			}
 			return tx.Commit()
 		}()
+		if turn, _ := ctx.Value(profileTurnKey{}).(*profileTurn); turn != nil {
+			// The connection has been returned to the pool. A rolled back
+			// attempt must retire its place before retrying the transaction.
+			if err != nil {
+				turn.release()
+			} else {
+				turn.wait()
+			}
+		}
 		if err == nil || attempt >= 3 || ctx.Err() != nil || !(errors.Is(err, errIdentityChanged) || dbx.IsTransactionConflict(err)) {
 			return err
 		}

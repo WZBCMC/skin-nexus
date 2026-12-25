@@ -2,28 +2,40 @@ package jobs
 
 import (
 	"context"
+	"slices"
 	"sync"
 )
 
 // Background is a bounded, in-memory queue for work which must outlive a
 // request. Durable plugin jobs use Store instead. Workers retire on idle.
 type Background struct {
-	ctx           context.Context
-	cancel        context.CancelFunc
-	mu            sync.Mutex
-	wg            sync.WaitGroup
-	active, limit int
-	pending       chan func(context.Context)
-	stopped       bool
+	ctx            context.Context
+	cancel         context.CancelFunc
+	mu             sync.Mutex
+	wg             sync.WaitGroup
+	active, limit  int
+	size, capacity int
+	ready          []*backgroundTask
+	tail           map[string]*backgroundTask
+	stopped        bool
+}
+
+type backgroundTask struct {
+	run     func(context.Context)
+	keys    []string
+	waiting int
+	next    []*backgroundTask
 }
 
 func NewBackground(workers, backlog int) *Background {
 	ctx, cancel := context.WithCancel(context.Background())
+	workers = max(1, workers)
 	return &Background{
-		ctx:     ctx,
-		cancel:  cancel,
-		limit:   max(1, workers),
-		pending: make(chan func(context.Context), max(0, backlog)),
+		ctx:      ctx,
+		cancel:   cancel,
+		limit:    workers,
+		capacity: workers + max(0, backlog),
+		tail:     make(map[string]*backgroundTask),
 	}
 }
 
@@ -32,25 +44,44 @@ var embedded = NewBackground(8, 64)
 
 // TryGo never blocks on queue capacity. The caller must account for rejection.
 func (g *Background) TryGo(task func(context.Context)) bool {
+	return g.TryGoOrdered(nil, task)
+}
+
+// TryGoOrdered admits a batch as one task. It waits for the previous
+// submission on each of its keys without occupying a worker. Dependencies
+// always point forward in admission order, even for overlapping batches.
+func (g *Background) TryGoOrdered(keys []string, task func(context.Context)) bool {
 	if g == nil {
 		g = embedded
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.stopped {
+	if g.stopped || g.size == g.capacity {
 		return false
 	}
-	if g.active < g.limit {
-		g.active++
-		g.wg.Go(func() { g.run(task) })
-		return true
+	t := &backgroundTask{run: task, keys: slices.Clone(keys)}
+	g.size++
+	for _, key := range t.keys {
+		if prev := g.tail[key]; prev != nil && prev != t {
+			prev.next = append(prev.next, t)
+			t.waiting++
+		}
+		g.tail[key] = t
 	}
-	select {
-	case g.pending <- task:
-		return true
-	default:
-		return false
+	if t.waiting == 0 {
+		g.schedule(t)
 	}
+	return true
+}
+
+// Called under mu. Only runnable tasks enter the worker queue.
+func (g *Background) schedule(t *backgroundTask) {
+	if g.active == g.limit {
+		g.ready = append(g.ready, t)
+		return
+	}
+	g.active++
+	g.wg.Go(func() { g.run(t) })
 }
 
 // TryGoPrepared reserves capacity before doing a synchronous write. The
@@ -83,20 +114,32 @@ func (g *Background) TryGoPrepared(ctx context.Context, prepare func(context.Con
 	return true, nil
 }
 
-func (g *Background) run(task func(context.Context)) {
+func (g *Background) run(task *backgroundTask) {
 	for {
-		task(g.ctx)
+		task.run(g.ctx)
 		// Test for idle under the admission lock, so an enqueue cannot race the
 		// last worker's exit and leave accepted work with no consumer.
 		g.mu.Lock()
-		select {
-		case task = <-g.pending:
-			g.mu.Unlock()
-		default:
+		g.size--
+		for _, key := range task.keys {
+			if g.tail[key] == task {
+				delete(g.tail, key)
+			}
+		}
+		for _, next := range task.next {
+			next.waiting--
+			if next.waiting == 0 {
+				g.schedule(next)
+			}
+		}
+		if len(g.ready) == 0 {
 			g.active--
 			g.mu.Unlock()
 			return
 		}
+		task, g.ready[0] = g.ready[0], nil
+		g.ready = g.ready[1:]
+		g.mu.Unlock()
 	}
 }
 

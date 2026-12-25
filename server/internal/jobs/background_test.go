@@ -5,8 +5,67 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestBackgroundOrderedBatchesDrainAfterProducers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := NewBackground(2, 3)
+		release := make(chan struct{})
+		ran := make(chan string, 6)
+		submit := func(name string, keys ...string) {
+			t.Helper()
+			if !q.TryGoOrdered(keys, func(ctx context.Context) {
+				if name == "first" {
+					<-release
+				}
+				if ctx.Err() != nil {
+					t.Error("ordinary drain canceled task")
+				}
+				ran <- name
+			}) {
+				t.Fatal("rejected", name)
+			}
+		}
+		submit("first", "a")
+		submit("batch", "a", "b", "a")
+		submit("second", "b")
+		submit("third", "a", "b")
+		submit("unrelated", "c")
+		synctest.Wait()
+		if len(ran) != 1 || <-ran != "unrelated" {
+			t.Fatal("blocked worker or out-of-order delivery")
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if err := q.DrainAfter(t.Context(), func() error {
+				submit("late", "a")
+				if q.TryGoOrdered([]string{"a"}, nil) {
+					t.Error("accepted past capacity")
+				}
+				return nil
+			}); err != nil {
+				t.Error(err)
+			}
+		}()
+		synctest.Wait()
+		if len(ran) != 0 || q.TryGo(nil) {
+			t.Fatal("incorrect drain admission")
+		}
+		close(release)
+		<-done
+		for _, want := range []string{"first", "batch", "second", "third", "late"} {
+			if got := <-ran; got != want {
+				t.Fatal(got, want)
+			}
+		}
+		if len(q.tail) != 0 || q.size != 0 || q.active != 0 {
+			t.Fatal("queue retained completed work")
+		}
+	})
+}
 
 func TestBackgroundBoundsAndDrain(t *testing.T) {
 	g := NewBackground(2, 1)

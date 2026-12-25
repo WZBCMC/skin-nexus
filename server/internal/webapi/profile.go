@@ -142,12 +142,15 @@ func (b *Backend) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 		writeErrCode(w, http.StatusUnauthorized, "wrong account or password", i18n.MsgCredentials)
 		return
 	}
-	retired, err := b.Store.DeleteUserReturningProfiles(r.Context(), uid)
+	write, published := store.OrderProfileCommit(r.Context())
+	defer published()
+	retired, err := b.Store.DeleteUserReturningProfiles(write, uid)
 	if err != nil {
 		writeInternal(r, w, err)
 		return
 	}
 	b.SyncDeletedAccount(uid, retired)
+	published()
 	if b.OnUserLifecycle != nil {
 		b.OnUserLifecycle(r.Context(), plugin.UserLifecycleEvent{Kind: "deleted", UserID: uid})
 	}

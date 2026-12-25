@@ -4,10 +4,60 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+
+	"skin-nexus/server/internal/plugin"
 )
+
+func TestAdminRenameGuardSnapshot(t *testing.T) {
+	ctx := t.Context()
+	b := newDiagBackend(t)
+	uid, err := b.Store.CreateUser(ctx, "frozen@example.test", "owner", "x", 2, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, uuid, err := b.Store.CreatePlayer(ctx, uid, "Frozen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	dir := filepath.Join(root, "freeze")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"plugin.json": `{"name":"freeze","version":"1.0.0","hookApi":2,"entrypoint":"index.js","permissions":["auth:guards"]}`,
+		"index.js":    `skin.guards.on("player.rename.check",p=>p.data.oldName!=="Frozen" || p.playerName!=="Later",{onError:"allow"})`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := plugin.NewHost(plugin.RuntimeConfig{Dir: root})
+	defer m.Close()
+	if err := m.Load(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Enable(ctx, "freeze"); err != nil {
+		t.Fatal(err)
+	}
+	b.MountPlugins(PluginsDeps{Host: m})
+	b.OnPlayerRenamed = func(string, string) { t.Error("unexpected rename notification") }
+	req := httptest.NewRequest(http.MethodPut, "/", strings.NewReader(`{"name":"Later"}`))
+	req.SetPathValue("pid", strconv.FormatInt(pid, 10))
+	rec := httptest.NewRecorder()
+	b.handleAdminPlayerRename(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatal(rec.Code, rec.Body)
+	}
+	if p, err := b.Store.PlayerByID(ctx, pid); err != nil || p.Name != "Frozen" || p.UUID != uuid {
+		t.Fatal(p, err)
+	}
+}
 
 func TestAdminRenameUsesCommittedUUID(t *testing.T) {
 	ctx := t.Context()

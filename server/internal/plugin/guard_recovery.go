@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"maps"
 	"slices"
@@ -14,6 +15,7 @@ import (
 type storedManifest struct {
 	Manifest
 	GuardPolicies map[string]bool `json:"guardPolicies"`
+	TreeSHA       string          `json:"treeSHA,omitempty"`
 }
 
 // Unrelated malformed fields (e.g. routes) must not hide declarations.
@@ -54,8 +56,9 @@ func committedPolicies(name string, raw []byte) map[string]bool {
 // Called under beginChange. Preserve the last good inventory/metadata read
 // across independent failures in reconciliation. Never consult candidate JS
 // or accept an allow override from a damaged directory or an older rollback.
-func (m *Manager) publishFailure(name string, next *instance, enabled bool) {
-	next.guardPolicies = m.failurePolicies(name, nil, enabled, false)
+func (m *Manager) publishFailure(name string, err error, enabled bool) {
+	next := failedInstance(name, err)
+	next.guardPolicies = m.failurePolicies(name, nil, enabled, errors.Is(err, errSwapUncertain))
 	m.replaceInstance(name, next)
 }
 
@@ -66,6 +69,12 @@ func (m *Manager) failurePolicies(name string, stored map[string]bool, enabled, 
 	ctx, cancel := m.workContext(m.ctx, 5*time.Second)
 	defer cancel()
 	current := m.currentPolicies(name)
+	m.mu.RLock()
+	deciding := m.deciding[name] != nil
+	m.mu.RUnlock()
+	if deciding || uncertain && enabled {
+		return maps.Clone(knownGuards)
+	}
 	if !enabled && current == nil {
 		on, err := m.readEnabledOption(ctx, name)
 		if err != nil {
@@ -75,9 +84,7 @@ func (m *Manager) failurePolicies(name string, stored map[string]bool, enabled, 
 		}
 	}
 
-	// An ambiguous activation can already have committed another scope.
-	// Keep our last successful read if the reconciliation read fails.
-	if st := m.platformStore(); st != nil && (stored == nil || uncertain) {
+	if st := m.platformStore(); st != nil && stored == nil {
 		meta, ok, err := st.GetPluginMeta(ctx, name)
 		if err != nil {
 			slog.Warn("plugin: cannot read guard metadata", "plugin", name, "error", err)

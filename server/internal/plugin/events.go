@@ -48,6 +48,10 @@ func (m *Manager) CheckGuard(ctx context.Context, kind string, p EventPayload) e
 	}
 	var targets []target
 	m.mu.RLock()
+	for name := range m.deciding {
+		m.mu.RUnlock()
+		return &GuardError{Plugin: name, Message: "guard activation unconfirmed", Code: "plugin.guard_unavailable"}
+	}
 	for _, name := range m.order {
 		inst := m.instances[name]
 		if !inst.enabled || inst.rt == nil {

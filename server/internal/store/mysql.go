@@ -44,13 +44,14 @@ var ErrModerationBan = errors.New("store: texture banned from republication")
 var ErrForbidden = errors.New("store: forbidden")
 
 type Mysql struct {
-	publicCards singleflight.Group
-	reads       pagecache.Reads
-	db          *dbx.DB
-	legacy      *auth.LegacyVerifier // nil = legacy logins rejected
-	now         func() time.Time
-	hashLocks   sync.Map      // active content address -> completion channel
-	hashSlots   chan struct{} // limits dedicated advisory-lock connections
+	publications profileOrder
+	publicCards  singleflight.Group
+	reads        pagecache.Reads
+	db           *dbx.DB
+	legacy       *auth.LegacyVerifier // nil = legacy logins rejected
+	now          func() time.Time
+	hashLocks    sync.Map      // active content address -> completion channel
+	hashSlots    chan struct{} // limits dedicated advisory-lock connections
 }
 
 // Open connects and pings the database, then hands the pool to the store.

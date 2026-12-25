@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"path/filepath"
 	"slices"
 )
 
@@ -354,135 +353,6 @@ func (m *Manager) flushLegacyConfig(ctx context.Context, name string, incoming *
 	return nil
 }
 
-// Recover declarations independently of entrypoint validation. A different
-// version in the live directory may already be the incoming manual package.
-// A previous or staged copy is useful only if it matches the metadata.
-func (m *Manager) historicalConfig(name string, meta PluginMetaRecord) (*ConfigSpec, error) {
-	type declaration struct {
-		Name, Version string
-		Config        *ConfigSpec
-	}
-	if len(meta.Manifest) != 0 {
-		var stored declaration
-		if err := json.Unmarshal(meta.Manifest, &stored); err != nil {
-			return nil, err
-		}
-		if stored.Name == name && stored.Config != nil {
-			return stored.Config, nil
-		}
-	}
-	if len(meta.Config) == 0 {
-		return nil, nil
-	}
-	for _, dir := range []string{
-		filepath.Join(m.pluginDir(), name),
-		filepath.Join(m.stateDir(), "pending", name, "tree"),
-		filepath.Join(m.stateDir(), "rollback", name),
-	} {
-		var old declaration
-		if readManifest(dir, &old) == nil && old.Name == name && old.Config != nil &&
-			(meta.Version == "" || meta.Version == old.Version) {
-			return old.Config, nil
-		}
-	}
-	return nil, nil
-}
-
-// A missing schema is never proof that the row contains only public data.
-// A pre-seeded config can still be adopted when every key is accounted for.
-// loadConfig subsequently validates the complete row, including its secrets.
-func coversConfig(fields map[string]*ConfigField, values map[string]any) bool {
-	for key, value := range values {
-		f := fields[key]
-		if f == nil {
-			return false
-		}
-		obj, object := value.(map[string]any)
-		if value != nil && (object != (f.Type == "object") || object && !coversConfig(f.ByName, obj)) {
-			return false
-		}
-	}
-	return true
-}
-
-// A manual change can remove an entire group (or the whole config block)
-// before the legacy fields are loaded. Managed swaps must also finish any
-// retained imports before deriving their public rollback snapshot.
-func (m *Manager) flushStoredConfig(ctx context.Context, name string, meta PluginMetaRecord, incoming *ConfigSpec, managed bool) error {
-	stored, err := m.historicalConfig(name, meta)
-	if err != nil {
-		return err
-	}
-	if !managed && stored != nil && incoming != nil && bytes.Equal(stored.Schema, incoming.Schema) {
-		return nil // the strict incoming schema reads the entire SQL row
-	}
-	var raw map[string]any
-	if !bytes.Equal(bytes.TrimSpace(meta.Config), []byte("null")) {
-		raw, err = decodePublicConfig(meta.Config)
-		if err != nil {
-			return err
-		}
-	}
-	var next *ConfigSchema
-	if incoming != nil {
-		next, err = parseConfigSchema(incoming.Schema)
-		if err != nil {
-			return err
-		}
-	}
-	if stored == nil {
-		if len(raw) == 0 || (meta.Version == "" && next != nil && coversConfig(next.ByName, raw)) {
-			return nil
-		}
-		return errors.New("cannot preserve plugin configuration without its previous schema; restore the original manifest")
-	}
-	schema, err := decodeConfigSchema(stored.Schema, true)
-	if err != nil {
-		return err
-	}
-	if !coversConfig(schema.ByName, raw) {
-		return errors.New("stored configuration has undeclared keys; restore the matching manifest")
-	}
-	// Do not guess which of two folded names was stored, or interpret a
-	// list of credentials as a public field in the corrected package.
-	needsImport := false
-	for _, f := range schema.ambiguous {
-		_, _, _, sealed, err := m.platformStore().GetPluginSecret(ctx, name, f.key)
-		if err != nil {
-			return err
-		}
-		obj := f.parent(raw, false)
-		value, exists := obj[f.name]
-		items, list := value.([]any)
-		if sealed || (value != nil && value != "" && !(list && len(items) == 0)) {
-			return &ConfigError{Path: f.name, Message: "ambiguous legacy secret; rotate and remove affected values before upgrading (docs/deploy.md)"}
-		}
-		if exists {
-			// The corrected declaration can omit a cleared field entirely.
-			f.removeEmptyPath(raw)
-			needsImport = true
-		}
-	}
-	var retained map[string]bool
-	if !managed && next != nil {
-		retained = next.SecretFields()
-	}
-	for _, f := range schema.secrets {
-		if _, exists := f.parent(raw, false)[f.name]; exists && !retained[f.key] {
-			needsImport = true
-			break
-		}
-	}
-	if !needsImport {
-		return nil
-	}
-	legacy, err := m.readSecrets(ctx, name, schema, raw, true)
-	if err != nil {
-		return err
-	}
-	return m.saveConfig(ctx, name, schema, raw, legacy)
-}
-
 func (m *Manager) saveConfig(ctx context.Context, name string, schema *ConfigSchema, normalized map[string]any, changes map[string]string) error {
 	public := cloneJSON(normalized).(map[string]any)
 	schema.stripSecrets(public)
@@ -490,12 +360,30 @@ func (m *Manager) saveConfig(ctx context.Context, name string, schema *ConfigSch
 	if err != nil {
 		return err
 	}
-	return m.withActivation(ctx, func(ctx context.Context) error {
+	ready := false
+	err = m.withActivation(ctx, func(ctx context.Context) error {
 		if err := m.writeSecrets(ctx, name, changes); err != nil {
 			return err
 		}
-		return m.platformStore().SetPluginConfig(ctx, name, raw)
+		if err := m.platformStore().SetPluginConfig(ctx, name, raw); err != nil {
+			return err
+		}
+		ready = true
+		return nil
 	})
+	if err != nil && ready {
+		// This path also covers pre-swap imports and cleanup of cleared
+		// fields, which may run before any writable form exists.
+		m.mu.Lock()
+		if inst := m.instances[name]; inst != nil && inst.configSchema != nil {
+			inst.config.uncertain.Store(true)
+			inst.config.importSecrets = nil
+		} else {
+			m.pendingImport[name] = true
+		}
+		m.mu.Unlock()
+	}
+	return err
 }
 
 func (m *Manager) writeSecrets(ctx context.Context, name string, changes map[string]string) error {

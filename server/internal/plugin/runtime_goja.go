@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"path"
 	"strings"
 	"sync"
@@ -120,13 +119,9 @@ type timeouts struct {
 	hook, auth, route, load time.Duration
 }
 
-func newRuntime(ctx context.Context, info Info, t timeouts, logSink func(string), cfg *configState, store *storeService, hostInfo func() HostInfo, account func() AccountService, jobStore *jobs.Store) (*runtime, error) {
+func newRuntime(ctx context.Context, info Info, src string, t timeouts, logSink func(string), cfg *configState, store *storeService, hostInfo func() HostInfo, account func() AccountService, jobStore *jobs.Store) (*runtime, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	src, err := os.ReadFile(info.ScriptPath)
-	if err != nil {
-		return nil, fmt.Errorf("read entrypoint: %w", err)
 	}
 	rt := &runtime{info: info, vm: goja.New(), defaults: t, logSink: logSink, config: cfg, store: store, hostInfo: hostInfo, account: account, jobStore: jobStore, jobHandlers: map[string]jobReg{}}
 	rt.busy = make(chan struct{}, 1)
@@ -157,7 +152,7 @@ func newRuntime(ctx context.Context, info Info, t timeouts, logSink func(string)
 		close(interrupted)
 	})
 	rt.executionCtx = loadCtx
-	_, err = safeVMCall(func() (goja.Value, error) { return rt.vm.RunString(string(src)) })
+	_, err := safeVMCall(func() (goja.Value, error) { return rt.vm.RunString(src) })
 	rt.executionCtx = nil
 	rt.sealed = true
 	// A fired callback must finish before the VM can be published or closed.

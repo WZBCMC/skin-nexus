@@ -37,7 +37,7 @@ func TestFailedUpgradePreservesSQLActivation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := db.UpsertPluginMeta(ctx, store.PluginMeta{Name: "sample", Version: "1.0.0", Config: []byte(`{"title":"original"}`)}); err != nil {
+	if err := db.UpsertPluginMeta(ctx, store.PluginMeta{Name: "sample", Version: "1.0.0", Manifest: []byte(v1), Config: []byte(`{"title":"original"}`)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.SetOption(ctx, "plugin_enabled:sample", "1"); err != nil {

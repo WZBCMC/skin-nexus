@@ -896,6 +896,9 @@ func (m *Mysql) CreatePlayerWithLimit(ctx context.Context, uid int64, name strin
 			return wrapPlayerCollision(err)
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO uuid_map (name, uuid, player_id) VALUES (?,?,?)`, name, uuid, pid)
+		if err == nil {
+			m.reserveProfiles(ctx, uuid)
+		}
 		return wrapPlayerCollision(err)
 	})
 	if err != nil {
