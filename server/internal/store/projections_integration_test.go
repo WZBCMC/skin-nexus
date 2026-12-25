@@ -102,7 +102,7 @@ func TestIntegrationPlayerBeforeCloset(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		if err := deleteUserTx(ctx, erase, uid); err != nil {
+		if err := deleteUserTx(ctx, erase, uid, nil); err != nil {
 			done <- err
 			return
 		}
@@ -162,7 +162,7 @@ func TestIntegrationDeleteUserVsRename(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		if err := deleteUserTx(ctx, erase, uid); err != nil {
+		if err := deleteUserTx(ctx, erase, uid, nil); err != nil {
 			done <- err
 			return
 		}
@@ -228,4 +228,8 @@ func TestIntegrationLargeRemap(t *testing.T) {
 			t.Fatal(i, got, err)
 		}
 	}
+}
+
+func TestIntegrationIdentityDeletionInterleavings(t *testing.T) {
+	checkIdentityDeletion(t, openTestStore(t))
 }

@@ -120,7 +120,7 @@ Full feature list: [docs site](https://docs.skin.yimingzhanshen.cn/). Under the 
 | Integrate a launcher | [docs.skin.yimingzhanshen.cn/launcher-api](https://docs.skin.yimingzhanshen.cn/launcher-api) |
 | Browse the knowledge handbook | [docs.skin.yimingzhanshen.cn/handbook](https://docs.skin.yimingzhanshen.cn/handbook/) |
 
-**Status** · The v0.7.0 backend drains plugin writes before migration, checks uncertain commits, protects nested secrets and rollback data, bounds asset memory, and batches Union UUID updates in order ([change history](docs/CHANGELOG.md)).
+**Status** · The v0.7.0 backend preserves plugin secrets and guard policies during upgrades, verifies rollback files, and coordinates player deletion with Union UUID updates and shutdown ([change history](docs/CHANGELOG.md)).
 
 ## Compatibility promise
 

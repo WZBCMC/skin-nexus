@@ -1174,21 +1174,25 @@ func main() {
 	// while HTTP is draining. An encoder already running must still finish.
 	var shutdown sync.WaitGroup
 	shutdown.Go(av.renders.work.Shutdown)
-	if err := drainAndStop(grace, srv, func() {
-		stopMaintenance()
-		unionCancel()
-		for _, queue := range []*jobs.Background{backend.MailTasks, backend.UnionTasks, indexNow.Tasks} {
-			shutdown.Go(func() { queue.Shutdown(grace) })
-		}
-		shutdown.Go(st.SharedReads().Shutdown)
-		shutdown.Go(ustack.wait)
-		shutdown.Go(func() { _ = pluginHost.Shutdown(grace) })
-		maintenance.Wait()
-		shutdown.Wait()
-		accessLog.Shutdown()
+	// HTTP handlers and claimed plugin jobs can both commit a retirement.
+	// Keep Union admission open until both have joined, even on forced drain.
+	if err := backend.UnionTasks.DrainAfter(grace, func() error {
+		return drainAndStop(grace, srv, func() {
+			stopMaintenance()
+			unionCancel()
+			for _, queue := range []*jobs.Background{backend.MailTasks, indexNow.Tasks} {
+				shutdown.Go(func() { queue.Shutdown(grace) })
+			}
+			shutdown.Go(st.SharedReads().Shutdown)
+			shutdown.Go(ustack.wait)
+			shutdown.Go(func() { _ = pluginHost.Shutdown(grace) })
+			maintenance.Wait()
+			shutdown.Wait()
+		})
 	}); err != nil {
 		slog.Warn("forced HTTP close", "error", err)
 	}
+	accessLog.Shutdown()
 	if listenErr != nil && !errors.Is(listenErr, http.ErrServerClosed) {
 		logx.Fatal("server: listen failed", "addr", addr, "error", listenErr)
 	}

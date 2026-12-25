@@ -193,8 +193,7 @@ func (rt *runtime) runMigrations(ctx context.Context, from, to int) error {
 		fn = rt.upgradeFn
 	}
 	payload := map[string]any{"from": from, "to": to}
-	_, err := rt.withContextTimeout(ctx, 5*time.Second, func() (goja.Value, error) {
+	return rt.withContextTimeout(ctx, 5*time.Second, func() (goja.Value, error) {
 		return fn(goja.Undefined(), rt.vm.ToValue(payload))
 	})
-	return err
 }

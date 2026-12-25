@@ -69,3 +69,32 @@ func TestRotationPersistenceCanReadStatus(t *testing.T) {
 		t.Fatal("loop still running")
 	}
 }
+
+func TestHotEnableDuringDisabledExit(t *testing.T) {
+	hub := newKeyHub(t, []*rsa.PrivateKey{genRSA(t, 2048)})
+	oldJitter := rotationJitterMax
+	rotationJitterMax = 0
+	defer func() { rotationJitterMax = oldJitter }()
+	s := newTestSigner(t, hub.URL, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer func() { cancel(); s.WaitRotation() }()
+	// Split the outgoing loop at the exact boundary between the failed
+	// poll and its deferred bookkeeping. StartRotation still sees it.
+	s.loopRunning, s.rotCtx, s.rotBase = true, ctx, 10*time.Millisecond
+	s.SetHubMode(false)
+	_, reason := s.rotateOnce(ctx)
+	if reason != ErrDisabled {
+		t.Fatal(reason)
+	}
+	s.SetHubMode(true)
+	if err := s.StartRotation(ctx, 12*time.Minute); err == nil {
+		t.Fatal("duplicate loop")
+	}
+	s.finishRotation(reason)
+	waitFor(t, 5*time.Second, func() bool { return s.PrivateKeyVersion() == "v1" })
+	cancel()
+	s.WaitRotation()
+	if s.loopRunning {
+		t.Fatal("rotation restarted after stop")
+	}
+}

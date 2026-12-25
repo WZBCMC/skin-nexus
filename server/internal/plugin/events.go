@@ -12,6 +12,24 @@ func (m *Manager) EmitEvent(ctx context.Context, kind string, p EventPayload) {
 	m.emit(eventGeneric, p)
 }
 
+// Called under Manager.mu. Retain policy only, never a retired VM or JS
+// closure. A second failed replacement inherits the same obligations.
+func (inst *instance) unavailableGuards() map[string]bool {
+	if inst.rt == nil {
+		return inst.denyWhileStopped
+	}
+	deny := make(map[string]bool)
+	for kind, entries := range inst.rt.hooks.guards {
+		for _, g := range entries {
+			if g.failClosed {
+				deny[kind] = true
+				break
+			}
+		}
+	}
+	return deny
+}
+
 // CheckGuard runs synchronous guards in plugin-name order. A deny returns
 // GuardError. A failing fail-closed guard also denies; a fail-open guard is
 // skipped. The super-admin break-glass option disables all guards.
@@ -33,6 +51,9 @@ func (m *Manager) CheckGuard(ctx context.Context, kind string, p EventPayload) e
 	for _, name := range m.order {
 		inst := m.instances[name]
 		if !inst.enabled || inst.rt == nil {
+			if inst.denyWhileStopped[kind] {
+				targets = append(targets, target{plugin: name, failClosed: true})
+			}
 			continue
 		}
 		for _, g := range inst.rt.hooks.guards[kind] {
@@ -41,6 +62,9 @@ func (m *Manager) CheckGuard(ctx context.Context, kind string, p EventPayload) e
 	}
 	m.mu.RUnlock()
 	for _, t := range targets {
+		if t.fn == nil {
+			return &GuardError{Plugin: t.plugin, Message: "guard unavailable", Code: "plugin.guard_unavailable"}
+		}
 		d, err := t.fn(ctx, p)
 		if err != nil {
 			if t.failClosed {

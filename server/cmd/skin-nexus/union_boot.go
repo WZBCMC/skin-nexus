@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -46,6 +47,7 @@ const unionDefaultAPIRoot = "https://skin.mualliance.ltd/api/union"
 // 「热切换」). A failed build leaves the zero value: Enabled()==false and
 // every route 404s.
 type unionStack struct {
+	toggle sync.Mutex // apply each hot toggle to all three components in order
 	reads  pagecache.Reads
 	on     atomic.Bool
 	out    *union.Outbound
@@ -90,6 +92,8 @@ func (u *unionStack) setEnabled(ctx context.Context, on bool) {
 	if u == nil || u.signer == nil {
 		return
 	}
+	u.toggle.Lock()
+	defer u.toggle.Unlock()
 	u.on.Store(on)
 	u.out.SetEnabled(on)
 	u.signer.SetHubMode(on) // trust statement: off = shared hub key unused

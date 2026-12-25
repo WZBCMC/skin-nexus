@@ -100,6 +100,17 @@ func (g *Background) run(task func(context.Context)) {
 	}
 }
 
+// DrainAfter keeps admission open until all producers have joined. Arm the
+// cancellation deadline first, even if a producer itself needs cancellation
+// to release a database connection shared with a queue worker.
+func (g *Background) DrainAfter(ctx context.Context, producers func() error) error {
+	stop := context.AfterFunc(ctx, g.cancel)
+	defer stop()
+	err := producers()
+	g.Shutdown(ctx)
+	return err
+}
+
 // Shutdown closes admission, allows draining until the shared deadline,
 // then signals cancellation and waits for cleanup before the database closes.
 func (g *Background) Shutdown(ctx context.Context) {

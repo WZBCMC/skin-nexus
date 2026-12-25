@@ -214,10 +214,7 @@ func (s *Service) DeletePlayer(ctx context.Context, uid, pid int64, meta CallMet
 	if e := s.ensure(); e != nil {
 		return e
 	}
-	if _, e := s.GetPlayer(ctx, uid, pid); e != nil {
-		return e
-	}
-	uuid, name, err := s.Store.AdminDeletePlayer(ctx, pid)
+	uuid, name, err := s.Store.DeleteOwnedPlayer(ctx, pid, uid)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return s.ownershipError()

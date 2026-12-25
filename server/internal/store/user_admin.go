@@ -41,27 +41,34 @@ func (m *Mysql) AdminSetPassword(ctx context.Context, uid int64, hash string) er
 // no cascades either; orphan visibility beats silent data loss).
 // ygg_join_sessions has no uid column (120s TTL, unusable once tokens die).
 func (m *Mysql) DeleteUser(ctx context.Context, uid int64) error {
-	tx, err := m.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := deleteUserTx(ctx, tx, uid); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err := m.DeleteUserReturningProfiles(ctx, uid)
+	return err
 }
 
-func deleteUserTx(ctx context.Context, tx *dbx.Tx, uid int64) error {
+// DeleteUserReturningProfiles captures the Union retirements at deletion,
+// excluding transfers and including any remap that committed first.
+func (m *Mysql) DeleteUserReturningProfiles(ctx context.Context, uid int64) ([][2]string, error) {
+	var retired [][2]string
+	err := m.identityTx(ctx, func(tx *dbx.Tx) error {
+		return deleteUserTx(ctx, tx, uid, &retired)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return retired, nil
+}
+
+func deleteUserTx(ctx context.Context, tx *dbx.Tx, uid int64, retired *[][2]string) error {
 	if err := lockUser(ctx, tx, uid); err != nil {
 		return err
 	}
 	// A rename of a later player can need the first player's unique name.
 	// Finish locking the entire set before removing any index entries.
 	var locked []int64
+	names := make(map[int64]string)
 	if err := visitReferences(ctx, tx, "SELECT id FROM players WHERE uid=?", func(pid int64) error {
-		var one int
-		err := tx.QueryRowContext(ctx, "SELECT 1 FROM players WHERE id=? AND uid=?"+tx.Engine().LockSQL(), pid, uid).Scan(&one)
+		var name string
+		err := tx.QueryRowContext(ctx, "SELECT name FROM players WHERE id=? AND uid=?"+tx.Engine().LockSQL(), pid, uid).Scan(&name)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -69,14 +76,19 @@ func deleteUserTx(ctx context.Context, tx *dbx.Tx, uid int64) error {
 			return err
 		}
 		locked = append(locked, pid)
+		names[pid] = name
 		return nil
 	}, uid); err != nil {
 		return err
 	}
+	profiles, err := deletePlayerMappings(ctx, tx, names)
+	if err != nil {
+		return err
+	}
+	if retired != nil {
+		*retired = profiles
+	}
 	for _, pid := range locked {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM uuid_map WHERE player_id=?", pid); err != nil {
-			return err
-		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM players WHERE id=?", pid); err != nil {
 			return err
 		}

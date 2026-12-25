@@ -165,12 +165,17 @@ func parseConfigField(name string, raw json.RawMessage, required bool) (*ConfigF
 	}
 	if f.Type == "array" {
 		var items struct {
-			Type string `json:"type"`
+			Type   string `json:"type"`
+			Format string `json:"format"`
+			XUI    string `json:"x-ui"`
 		}
 		if len(def.Items) > 0 {
 			if err := json.Unmarshal(def.Items, &items); err != nil {
 				return nil, fmt.Errorf("config field %q items: %w", name, err)
 			}
+		}
+		if items.Format == "secret" || items.XUI == "password" {
+			return nil, fmt.Errorf("config field %q: array items cannot be secrets", name)
 		}
 		if items.Type == "" {
 			items.Type = "string"
@@ -486,7 +491,8 @@ func defaultsForFields(fields []*ConfigField) map[string]any {
 	return out
 }
 
-// Keep existing top-level keys. A digest of a JSON array fits the 100
+// Keep top-level names in the admin API. The SQL store encodes those
+// separately from this reserved namespace. A digest of a JSON array fits the 100
 // character SQL column regardless of depth and distinguishes ["a.b"] from
 // ["a","b"]. Reserve its namespace even across changes of schema.
 const nestedPrefix = "~nested:"
@@ -498,9 +504,16 @@ type secretField struct {
 }
 
 func (s *ConfigSchema) indexSecrets(parents []string, fields []*ConfigField) error {
+	var names []string
 	for _, f := range fields {
 		path := append(parents, f.Name)
 		if f.Secret {
+			for _, other := range names {
+				if strings.EqualFold(other, f.Name) {
+					return fmt.Errorf("secret fields %q and %q differ only in case", other, f.Name)
+				}
+			}
+			names = append(names, f.Name)
 			key := f.Name
 			if len(parents) > 0 {
 				encoded, _ := json.Marshal(path)
@@ -571,7 +584,7 @@ func (s *ConfigSchema) MaskSecrets(values map[string]any) map[string]any {
 type configState struct {
 	mu            sync.RWMutex
 	values        map[string]any
-	importSecrets bool // legacy nested values need encryption on activation
+	importSecrets map[string]bool // guarded by beginChange until activation or save commits
 }
 
 func newConfigState(values map[string]any) *configState {

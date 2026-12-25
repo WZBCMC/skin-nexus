@@ -60,12 +60,14 @@ description: "SkinNexus 插件创作规范（宿主 v2）：plugin.json 清单�
 - 管理面板「插件」页可启用/停用/重载、编辑配置、查看健康/路由/最近日志。
 - 修改入口 JS 或 UI 资源后必须**重载**（或重启）才生效。
 - 推荐安装方式：上传/市场安装**签名 bundle zip**（含 `plugin.json`、`index.js`、`market.json`、`bundle.json`）。
-  宿主校验 Ed25519 签名 + 内容摘要后，staging 解压 → 原子替换 → 默认 disabled；
+  宿主校验 Ed25519 签名 + 内容摘要后，在暂存目录解压并按切换日志发布，新装默认 disabled；
   升级保留启停状态并保留上一版用于回滚。市场安装的未签名/未知密钥/签名错误包一律拒绝；
   本地上传可在风险确认后安装，并在插件列表永久标注来源与信任等级。
 - 作者打包/签名/发布 registry 的完整流程见 [`plugin-publishing.md`](plugin-publishing.md)。
 - 安装状态在 `<data>/plugins/.state/`；手动放目录仍可用于开发，但不会获得签名校验/回滚。
 - 安装与回滚在切换目录前记录包来源、签名状态和文件摘要。升级逐层保留新模式仍声明的配置。新版本提交后才替换上一份回滚目录和公开配置，升级失败或提交前中断时原回滚点仍可用。回滚沿用加密存储中的当前密钥。
+- 宿主检查候选文件的写入、同步和关闭结果，从叶目录向上同步到暂存父目录，写入切换日志和公开配置回执后才改名。现役目录切换后同步两端的父目录，再提交数据库。提交后发布来源记录，将原回滚点移入待清理区，晋升并校验新回滚目录和回执，最后清理旧副本和日志。恢复可重放未完成的晋升。
+- 目录同步依赖操作系统与文件系统支持。在不支持刷新目录句柄的 Windows 文件系统上仍检查文件同步和改名结果，但断电后目录项可能丢失。数据库与文件系统无法联合原子提交，请同时备份两者，缺失目录的修复步骤见 [部署手册](deploy.md)。
 - 静态资源按已发布的插件版本、文件和主题共享并发读取结果。单个文件上限 8 MiB，全进程在用的资源缓冲预算为 64 MiB，最多同时传送 256 个正文，超限返回 503。HEAD 和命中缓存验证的 304 响应无需读取文件正文。
 - 启动时逐个恢复未完成的切换，再核对目录内容。恢复失败的插件单独标为错误。已管理的目录被改动后需重新安装，版本号相同也不能沿用原签名。
 - 事件、Guard、钩子、路由和任务处理函数只在入口脚本加载时注册。宿主在账号服务和已启用的 Union 回调全部接好后才领取任务。取消中的任务若因停机失去执行者，租约过期后会转为已取消。
@@ -166,8 +168,10 @@ name/version 不一致、zip 越界一律拒绝。
 - 支持 `type`（object/string/integer/number/boolean/array）、`properties`、`required`、`default`、
   `enum`、`minimum`/`maximum`、`format: "secret"`、`x-ui`（text/textarea/select/checkbox/password/number/list）。
 - 未知字段/类型不符/越界/缺必填会在保存时返回 400；加载时配置非法会把插件标记为 error。
-- 任意层级的字符串字段都可用 `format: "secret"` 或 `x-ui: "password"` 标记为密钥。宿主按完整字段路径独立加密，字段名中的点号按字面处理。顶层密钥名保留原存储键，`~nested:` 前缀专用于嵌套密钥。公开配置和回滚记录均不保存密钥，后台只返回掩码。密钥不能声明默认值，含密钥的对象请在各个公开字段上设置默认值。
-- 保存时省略密钥或原样提交 `********` 会保留已有值。空字符串清除可选密钥，必填密钥缺失或清空时保存失败。公开配置和密钥更改一起提交。
+- 根对象及任意深度对象的字符串属性可用 `format: "secret"` 或 `x-ui: "password"` 标记为密钥。数组只支持公开的 string、integer、number 元素，清单校验拒绝在 `items` 声明上述敏感注解。旧包若曾将密钥放在数组中，请轮换密钥并改用对象属性，同时检查旧配置、回执和备份。
+- 同一对象内禁止声明仅大小写不同的两个密钥名。宿主按完整属性路径生成定长存储键，点号按字面处理，顶层密钥禁用 `~nested:` 前缀。兼容读取按原名存储的旧顶层密钥，精确区分大小写。密钥不能声明默认值，含密钥的对象请在各个公开字段上设置默认值。
+- 后台只返回掩码。保存时省略密钥或原样提交 `********` 会保留已有值。空字符串清除可选密钥，必填密钥缺失或清空时保存失败。公开配置与密钥更改一起提交。
+- 旧版公开配置中待迁移的嵌套密钥在成功激活或保存时一并加密并移除明文。若此时直接进行托管替换，宿主先单独提交待迁移的密钥与清理后的公开配置，再生成新回执。迁移事务失败时保留原记录。新回滚回执只写入公开配置。
 - 运行时读取：`skin.config.get(key)`、`skin.config.all()`；配置修改立即生效，无需重载。
 
 ## 6. 命名空间数据（`skin.store`）
@@ -199,6 +203,7 @@ skin.store.collection("notes").list({ prefix: "", limit: 100 });
   迁移只能调用 `skin.config` / `skin.store`。
 - 禁用不删数据。普通卸载保留配置、密钥、命名空间数据、回滚点和任务，兼容版本重装后可继续执行。
 - `DELETE /api/admin/v1/plugins/{name}?purge=1` 停止该插件的运行时，删除其全部任务（包括已认领任务）、配置、密钥、KV、文档、迁移和安装记录，同时清除回滚目录、回执和切换暂存文件。成功后无法通过回滚或同名重装恢复旧配置与任务。审计 `plugin_uninstall` 记录 `purge` 值。
+- 启动时清理 `.state/staging` 中可识别的遗留 ZIP 和解压目录。彻底卸载清理该插件的遗留暂存目录和已失去持有者的匿名上传。旧版无归属的随机目录只在启动时清理。持有文件锁的暂存区和无法识别的条目予以保留。
 
 ## 7. 路由（`skin.route` + manifest `routes`）
 
@@ -386,6 +391,7 @@ skin.guards.on("user.registration.check", function (e) {
 - guard 目录：`user.registration.check`、`auth.login.check`、`auth.join.check`、`profile.update.check`、
   `player.rename.check`、`texture.upload.check`、`texture.delete.check`。
   guard 同步执行，必须显式 `onError: "deny"|"allow"`；超时/异常按该策略处理。
+  托管升级、回滚及失败恢复期间，旧版守卫暂不可用时仍执行其失败策略，直到替代版本接管或管理员明确停用、卸载插件。已开启的紧急旁路仍然生效。
 - guard payload：注册 `{ip,data:{email,nickname,pluginData?}}`；登录 `{ip,data:{identifier}}`；
   资料修改 `{userId,ip,data:{nickname,email}}`；角色改名 `{userId,playerId,playerName,data:{oldName}}`；
   上传 `{userId,type,ip,data:{filename,pluginData?}}`；
@@ -410,6 +416,8 @@ skin.log(...args)
 
 返回语义：profile 返回 `{SKIN,CAPE}` 覆盖（空字符串删除、undefined 不改）；texture 返回字符串；
 事件返回值忽略；所有 hook 超时/异常 fail-open。过滤器严格在 `AssembleTextures` 签名之前执行。
+
+通过 `Manager.Bus()` 注册的 Go 钩子需响应上下文取消。调用方超时后停止等待，宿主停机时仍会等待已接纳的回调退出，再释放依赖资源。
 
 ### 10.1 头像重定向（`onAvatarFilter` + `media`）
 
@@ -519,7 +527,8 @@ skin.jobs.cancelRequested(id); // 只读；job 步内也可调用（步不是 ad
 - **一个 step 只做少量上游请求**：`net.http` 默认每 host 4 次/秒窗口，把整页（list + 每项 info/texture）
   塞进一个 step 会触发 `net.rate_limited`。用 `delayMS` 拉开步距，长任务拆成多条记录级 step。
 - 每个 step 在插件专属 job VM 中执行（不占请求 VM 锁）；超时/异常按 `maxAttempts` 退避重试。
-- 超时预算覆盖 VM 排队、嵌套 Guard、结果转换期间的账号、网络和存储调用，以及 Union 队列拒收时的同步失败审计。执行前 VM 被替换不消耗重试次数。缺少处理函数的任务会暂停并记录原因，重新安装或启用提供该函数的版本后继续。
+- VM 排队、嵌套 Guard、结果转换中的账号、网络和存储调用，以及 Union 队列拒收时的同步失败审计共用调用方预算。纹理咨询锁释放只使用部分剩余预算，无法确认释放时丢弃连接。JS 中断无法强制终止原生文件操作或不响应取消的驱动，超时也不会撤销已提交的变更，重试须考虑幂等性。
+- 释放 VM 前，宿主将路由响应和过滤器、Guard、任务结果转换为独立数据。执行前 VM 被替换不消耗重试次数。缺少处理函数的任务会暂停并记录原因，重新安装或启用提供该函数的版本后继续。优雅停机时先排空在途插件任务，再关闭 Union 出站队列，两者共用停机期限。
 - 取消在 step 之间生效（含排队中的任务）；`cancel` 后任务状态为 `cancelling/cancelled`，`resume` 可重新排队。
   **一个正在跑的长步不会被中断**——步内要感知取消就轮询 `skin.jobs.cancelRequested(jobId)`，
   看到 true 收尾退出即可。细节见下方折叠块。

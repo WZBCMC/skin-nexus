@@ -302,7 +302,7 @@ func checkReferenceDeletionOrder(t *testing.T, s *Mysql) {
 			t.Fatal(err)
 		}
 		wear := func(tx *dbx.Tx) error { return s.setSlotTx(ctx, tx, pid, wearer, "cape", cape, true) }
-		erase := func(tx *dbx.Tx) error { return deleteUserTx(ctx, tx, wearer) }
+		erase := func(tx *dbx.Tx) error { return deleteUserTx(ctx, tx, wearer, nil) }
 		if i == 0 {
 			interleaveTx(t, ctx, s, erase, wear, nil, ErrNotFound)
 		} else {

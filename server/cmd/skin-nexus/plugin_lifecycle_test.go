@@ -339,3 +339,79 @@ func TestPluginPurgeRemovesRollbackAndLeases(t *testing.T) {
 		t.Fatal("resurrected settings", err)
 	}
 }
+
+func TestFailedLegacyActivationMaskedSave(t *testing.T) {
+	for _, omit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("omit=%t", omit), func(t *testing.T) {
+			ctx, db, root := t.Context(), pluginDatabase(t), t.TempDir()
+			box, err := plugin.NewSecretBox("", filepath.Join(t.TempDir(), "key"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := plugin.RuntimeConfig{Dir: root, Store: pluginStore{st: db}, SecretBox: box}
+			const manifest = `{"name":"sample","version":"1.0.0","hookApi":2,"entrypoint":"index.js","permissions":["config"],"config":{"schema":{"type":"object","properties":{"label":{"type":"string"},"group":{"type":"object","required":["key"],"properties":{"key":{"type":"string","format":"secret"}}}}}}}`
+			pluginFiles(t, root, "sample", manifest, `throw new Error("startup failed")`)
+			value := rand.Text()
+			raw := fmt.Appendf(nil, `{"label":"old","group":{"key":%q}}`, value)
+			if err := db.UpsertPluginMeta(ctx, store.PluginMeta{Name: "sample", Version: "1.0.0", HookAPI: 2, Runtime: "goja", Manifest: []byte(manifest), Config: raw, State: "loaded"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetOption(ctx, "plugin_enabled:sample", "1"); err != nil {
+				t.Fatal(err)
+			}
+			m := loadPluginHost(t, cfg)
+			if !strings.Contains(m.List()[0].LastError, "startup failed") {
+				t.Fatal(m.List()[0].LastError)
+			}
+			view, err := m.PluginConfig("sample")
+			if err != nil || view.Values["group"].(map[string]any)["key"] != "********" {
+				t.Fatal("legacy value not masked", err)
+			}
+			view.Values["label"] = "new"
+			if omit {
+				delete(view.Values, "group")
+			}
+			// Fail each half of the transaction in turn. The public update
+			// must see the new ciphertext, but a rollback must undo it.
+			for _, trigger := range []string{
+				`BEFORE INSERT ON plugin_secrets`,
+				`BEFORE UPDATE OF config ON plugin_meta WHEN EXISTS (SELECT 1 FROM plugin_secrets WHERE plugin='sample')`,
+			} {
+				if _, err := db.DB().Exec(`CREATE TRIGGER reject_import ` + trigger + ` BEGIN SELECT RAISE(ABORT,'import refused'); END`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := m.SavePluginConfig(ctx, "sample", view.Values); err == nil || !strings.Contains(err.Error(), "import refused") {
+					t.Fatal("missing import", trigger, err)
+				}
+				if meta, err := db.GetPluginMeta(ctx, "sample"); err != nil || !bytes.Equal(meta.Config, raw) {
+					t.Fatal("failed transaction lost legacy config", err)
+				}
+				var rows int
+				if err := db.DB().QueryRow("SELECT COUNT(*) FROM plugin_secrets WHERE plugin='sample'").Scan(&rows); err != nil || rows != 0 {
+					t.Fatal("failed transaction published ciphertext", rows, err)
+				}
+				if _, err := db.DB().Exec("DROP TRIGGER reject_import"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := m.SavePluginConfig(ctx, "sample", view.Values); err != nil {
+				t.Fatal(err)
+			}
+			if meta, err := db.GetPluginMeta(ctx, "sample"); err != nil || bytes.Contains(meta.Config, []byte(value)) {
+				t.Fatal("plaintext persisted", err)
+			}
+			var ct, nonce []byte
+			if err := db.DB().QueryRow("SELECT ciphertext,nonce FROM plugin_secrets WHERE plugin='sample'").Scan(&ct, &nonce); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := box.OpenString(ct, nonce); err != nil || got != value {
+				t.Fatal("ciphertext mismatch", err)
+			}
+			m.Close()
+			pluginFiles(t, root, "sample", manifest, fmt.Sprintf(`if(skin.config.get("group").key!==%q || skin.config.get("label")!=="new") throw Error("lost configuration")`, value))
+			if st := loadPluginHost(t, cfg).List()[0]; !st.Enabled {
+				t.Fatal("restart failed", st.LastError)
+			}
+		})
+	}
+}

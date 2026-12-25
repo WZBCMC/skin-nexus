@@ -67,9 +67,8 @@ type Backend struct {
 	// grant revocation — same semantics as the self-service change).
 	OnUserCredentialChange func(uid int64)
 	// OnUserDeleted fires after a successful user deletion with the (uuid,
-	// name) pairs of the account's players, read BEFORE the transactional
-	// delete (players/uuid_map rows are gone afterwards). main wires the
-	// best-effort union hub announcement (webapi create-sync precedent).
+	// name) pairs locked and captured inside the deletion transaction.
+	// Main wires the best-effort Union hub announcement.
 	OnUserDeleted func(uid int64, players [][2]string)
 	// OnUserLifecycle mirrors admin-driven deletions into the plugin host's
 	// lifecycle event stream (nil = no plugins).

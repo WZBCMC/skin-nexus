@@ -87,9 +87,10 @@ func TestForcedDrainJoinsHTTPQueuesAndPlugins(t *testing.T) {
 	cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- drainAndStop(grace, server, func() {
-			q.Shutdown(grace)
-			_ = host.Shutdown(grace)
+		done <- q.DrainAfter(grace, func() error {
+			return drainAndStop(grace, server, func() {
+				_ = host.Shutdown(grace)
+			})
 		})
 	}()
 	select {

@@ -230,3 +230,42 @@ func TestLegacyNestedSecretPromotedAndCleared(t *testing.T) {
 		t.Fatal("cleared value reappeared")
 	}
 }
+
+func TestLegacySecretImportedBeforeReplacingFailedPlugin(t *testing.T) {
+	ctx := t.Context()
+	manifest := `{"name":"demo","version":"1.0.0","hookApi":2,"entrypoint":"index.js","permissions":["config"],"config":{"schema":{"type":"object","properties":{"label":{"type":"string"},"group":{"type":"object","properties":{"key":{"format":"secret"}}}}}}}`
+	root := putPlugin(t, "demo", manifest, `throw Error("startup failed")`)
+	box, err := NewSecretBox("", filepath.Join(t.TempDir(), "key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := newMemPlatformStore()
+	if err := st.SetOption(ctx, optionKey("demo"), "1"); err != nil {
+		t.Fatal(err)
+	}
+	value := txID()
+	raw := fmt.Appendf(nil, `{"group":{"key":%q},"label":"old"}`, value)
+	if err := st.SetPluginConfig(ctx, "demo", raw); err != nil {
+		t.Fatal(err)
+	}
+	m := NewHost(RuntimeConfig{Dir: root, Store: st, SecretBox: box})
+	defer m.Close()
+	if err := m.Load(root); err != nil {
+		t.Fatal(err)
+	}
+	if !m.instances["demo"].loadFailed {
+		t.Fatal("entrypoint did not fail")
+	}
+	path := filepath.Join(t.TempDir(), "upgrade.zip")
+	writeZip(t, path, map[string]string{"plugin.json": strings.Replace(manifest, "1.0.0", "2.0.0", 1), "index.js": "void 0"})
+	if _, err := m.InstallBundle(ctx, path, InstallOptions{AcceptUnverified: true, Consent: true}); err != nil {
+		t.Fatal(err)
+	}
+	values := m.instances["demo"].config.all()
+	if values["label"] != "old" || values["group"].(map[string]any)["key"] != value {
+		t.Fatal("replacement lost legacy config")
+	}
+	if data, err := os.ReadFile(m.swapPath("rollback", "demo")); err != nil || bytes.Contains(data, []byte(value)) {
+		t.Fatal("unsafe rollback receipt", err)
+	}
+}

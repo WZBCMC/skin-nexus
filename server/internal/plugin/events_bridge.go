@@ -55,7 +55,7 @@ func payloadMap(p EventPayload) map[string]any {
 		m["ip"] = p.IP
 	}
 	if p.Data != nil {
-		m["data"] = p.Data
+		m["data"] = toJSValue(p.Data)
 	}
 	return m
 }
@@ -129,7 +129,7 @@ func (rt *runtime) onGuard(call goja.FunctionCall) goja.Value {
 
 func (rt *runtime) wrapEvent(fn goja.Callable, d time.Duration) eventFn {
 	return func(ctx context.Context, p EventPayload) error {
-		_, err := rt.withContextTimeout(ctx, d, func() (goja.Value, error) {
+		err := rt.withContextTimeout(ctx, d, func() (goja.Value, error) {
 			return fn(goja.Undefined(), rt.vm.ToValue(payloadMap(p)))
 		})
 		if err != nil {
@@ -141,31 +141,32 @@ func (rt *runtime) wrapEvent(fn goja.Callable, d time.Duration) eventFn {
 
 func (rt *runtime) wrapGuard(fn goja.Callable, d time.Duration) guardFn {
 	return func(ctx context.Context, p EventPayload) (GuardDecision, error) {
-		var result any
-		_, err := rt.withContextTimeout(ctx, d, func() (goja.Value, error) {
+		var decision GuardDecision
+		err := rt.withContextTimeout(ctx, d, func() (goja.Value, error) {
 			val, err := fn(goja.Undefined(), rt.vm.ToValue(payloadMap(p)))
-			if err == nil && val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
-				result = val.Export()
+			if err != nil {
+				return nil, err
 			}
-			return nil, err
+			if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
+				decision.Allow = true
+				return nil, nil
+			}
+			switch result := val.Export().(type) {
+			case bool:
+				decision.Allow = result
+			case map[string]any:
+				decision.Allow, _ = result["allow"].(bool)
+				decision.Message, _ = result["message"].(string)
+				decision.Code, _ = result["code"].(string)
+			default:
+				decision.Message = "guard returned an invalid response"
+			}
+			return nil, nil
 		})
 		if err != nil {
 			rt.record(err)
-			return GuardDecision{Allow: false}, err
+			return GuardDecision{}, err
 		}
-		if result == nil {
-			return GuardDecision{Allow: true}, nil
-		}
-		if b, ok := result.(bool); ok {
-			return GuardDecision{Allow: b}, nil
-		}
-		obj, ok := result.(map[string]any)
-		if !ok {
-			return GuardDecision{Allow: false, Message: "guard returned an invalid response"}, nil
-		}
-		allow, _ := obj["allow"].(bool)
-		msg, _ := obj["message"].(string)
-		code, _ := obj["code"].(string)
-		return GuardDecision{Allow: allow, Message: msg, Code: code}, nil
+		return decision, nil
 	}
 }

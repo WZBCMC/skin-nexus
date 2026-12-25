@@ -320,11 +320,7 @@ func (s *UnionSigner) ResumeRotation() error {
 	}
 	s.suspended = false
 	s.changes = 0
-	if !s.stopped && s.rotCtx != nil && s.rotCtx.Err() == nil && s.rotBase > 0 && !s.loopRunning {
-		s.loopRunning = true
-		ctx, base := s.rotCtx, s.rotBase
-		s.loops.Go(func() { s.rotationLoop(ctx, base) })
-	}
+	s.resumeLoopLocked()
 	s.mu.Unlock()
 	s.audit.call("union.signer.rotation.resumed", nil)
 	return nil
@@ -338,19 +334,30 @@ func (s *UnionSigner) WaitRotation() {
 	s.loops.Wait()
 }
 
+func (s *UnionSigner) resumeLoopLocked() {
+	ctx, base := s.rotCtx, s.rotBase
+	if s.loopRunning || s.stopped || s.suspended || !s.Enabled() || !s.hubMode.Load() || ctx == nil || ctx.Err() != nil || base <= 0 {
+		return
+	}
+	s.loopRunning = true
+	s.loops.Go(func() { s.rotationLoop(ctx, base) })
+}
+
+func (s *UnionSigner) finishRotation(reason error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loopRunning = false
+	// A hot enable or a resume may have seen the outgoing loop as running.
+	// Recheck intent under the same lock that admits its successor.
+	if errors.Is(reason, ErrDisabled) || errors.Is(reason, ErrRotationSuspended) {
+		s.resumeLoopLocked()
+	}
+}
+
 // rotationLoop polls with jitter until the context ends or rotation suspends.
 func (s *UnionSigner) rotationLoop(ctx context.Context, base time.Duration) {
-	suspendedExit := false
-	defer func() {
-		s.mu.Lock()
-		s.loopRunning = false
-		// Resume may arrive between setting suspended and the loop unwinding.
-		if suspendedExit && !s.suspended && !s.stopped && ctx.Err() == nil {
-			s.loopRunning = true
-			s.loops.Go(func() { s.rotationLoop(ctx, base) })
-		}
-		s.mu.Unlock()
-	}()
+	var reason error
+	defer func() { s.finishRotation(reason) }()
 	for {
 		wait := base
 		if rotationJitterMax > 0 {
@@ -362,12 +369,9 @@ func (s *UnionSigner) rotationLoop(ctx context.Context, base time.Duration) {
 		case <-time.After(wait):
 		}
 		if _, err := s.rotateOnce(ctx); err != nil {
-			switch {
-			case errors.Is(err, ErrRotationSuspended):
-				suspendedExit = true
+			if errors.Is(err, ErrRotationSuspended) || errors.Is(err, ErrDisabled) || errors.Is(err, ErrNotConfigured) {
+				reason = err
 				return
-			case errors.Is(err, ErrDisabled), errors.Is(err, ErrNotConfigured):
-				return // halt: needs human action or reconfiguration
 			}
 			s.audit.call("union.signer.rotation.error", map[string]any{"error": err.Error()})
 		}

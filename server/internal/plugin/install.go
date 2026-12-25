@@ -52,7 +52,7 @@ func (m *Manager) stateDir() string {
 
 func (m *Manager) ensureInstallDirs() error {
 	for _, d := range []string{"staging", "rollback", "quarantine", "cache"} {
-		if err := os.MkdirAll(filepath.Join(m.stateDir(), d), 0o755); err != nil {
+		if err := ensureDir(filepath.Join(m.stateDir(), d), 0o755); err != nil {
 			return err
 		}
 	}
@@ -69,28 +69,17 @@ func txID() string {
 // downloads already verified the transport SHA-256; InspectBundle re-checks
 // the signature here.
 func (m *Manager) InstallBytes(ctx context.Context, data []byte, opts InstallOptions) (*InstallResult, error) {
-	if err := m.ensureInstallDirs(); err != nil {
-		return nil, err
-	}
-	tmp, err := os.CreateTemp(filepath.Join(m.stateDir(), "staging"), "bundle-*.zip")
+	path, release, err := m.stageBytes(data)
 	if err != nil {
 		return nil, err
 	}
-	path := tmp.Name()
-	defer os.Remove(path)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return nil, err
-	}
-	if err := tmp.Close(); err != nil {
-		return nil, err
-	}
+	defer release()
 	return m.InstallBundle(ctx, path, opts)
 }
 
-// InstallBundle inspects trust, stages the bundle, and atomically swaps it into
-// the live plugin directory. New installs stay disabled; upgrades keep their
-// previous enabled state.
+// InstallBundle inspects trust, stages the bundle and journals the live
+// directory switch. New installs stay disabled. Upgrades keep their previous
+// enabled state.
 func (m *Manager) InstallBundle(ctx context.Context, zipPath string, opts InstallOptions) (result *InstallResult, retErr error) {
 	if err := m.ensureInstallDirs(); err != nil {
 		return nil, err
@@ -141,12 +130,12 @@ func (m *Manager) InstallBundle(ctx context.Context, zipPath string, opts Instal
 			_ = txStore.UpdateInstallTx(commit, txid, state, retErr.Error())
 		}()
 	}
-	tx := txID()
-	stage := filepath.Join(m.stateDir(), "staging", tx)
-	if err := os.MkdirAll(stage, 0o755); err != nil {
+	lease, err := m.newStage(insp.Name)
+	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(stage)
+	defer lease.release()
+	stage := lease.path
 	if err := extractZip(zipPath, stage); err != nil {
 		return nil, err
 	}
@@ -214,7 +203,7 @@ func (m *Manager) InstallBundle(ctx context.Context, zipPath string, opts Instal
 func (m *Manager) enabledBeforeSwap(ctx context.Context, name string) bool {
 	m.mu.RLock()
 	inst := m.instances[name]
-	running := inst != nil && inst.enabled
+	running := inst != nil && (inst.enabled || len(inst.denyWhileStopped) > 0)
 	m.mu.RUnlock()
 	return running || m.enabledOption(ctx, name)
 }
@@ -351,6 +340,9 @@ func (m *Manager) Uninstall(ctx context.Context, name string, purge bool) error 
 	// submit jobs. A late claim still has to match its original lease and
 	// the worker's final UPDATE can never recreate a deleted row.
 	if purge {
+		if err := m.cleanupStaging(name); err != nil {
+			return err
+		}
 		for _, path := range []string{
 			filepath.Join(m.stateDir(), "rollback", name),
 			m.swapPath("rollback", name),
@@ -367,12 +359,12 @@ func (m *Manager) Uninstall(ctx context.Context, name string, purge bool) error 
 	}
 	target := filepath.Join(m.pluginDir(), name)
 	trash := filepath.Join(m.stateDir(), "quarantine", "trash", txID())
-	if err := os.MkdirAll(filepath.Dir(trash), 0o755); err != nil {
+	if err := ensureDir(filepath.Dir(trash), 0o755); err != nil {
 		return err
 	}
 	moved := false
 	if _, err := os.Lstat(target); err == nil {
-		if err := os.Rename(target, trash); err != nil {
+		if err := moveDurably(target, trash); err != nil {
 			return err
 		}
 		moved = true
@@ -405,7 +397,7 @@ func (m *Manager) Uninstall(ctx context.Context, name string, purge bool) error 
 	return nil
 }
 
-func (m *Manager) stopRuntime(name string) {
+func (m *Manager) stopRuntime(name string, replacing bool) {
 	m.mu.Lock()
 	inst, ok := m.instances[name]
 	if !ok {
@@ -413,6 +405,11 @@ func (m *Manager) stopRuntime(name string) {
 		return
 	}
 	rt, jobRt := inst.rt, inst.jobRt
+	if replacing {
+		inst.denyWhileStopped = inst.unavailableGuards()
+	} else {
+		inst.denyWhileStopped = nil
+	}
 	inst.rt, inst.jobRt = nil, nil
 	inst.enabled = false
 	inst.state = "disabled"

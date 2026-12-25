@@ -12,7 +12,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	goruntime "runtime"
 	"strings"
 	"time"
 )
@@ -121,7 +120,7 @@ func readRecord(path string, record any) error {
 // directory sync makes the rename durable on systems that support it.
 func writeRecord(path string, record any) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := ensureDir(dir, 0700); err != nil {
 		return err
 	}
 	f, err := os.CreateTemp(dir, ".record-*")
@@ -129,25 +128,10 @@ func writeRecord(path string, record any) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	err = json.NewEncoder(f).Encode(record)
-	if err == nil {
-		err = f.Sync()
-	}
-	if err = errors.Join(err, f.Close()); err != nil {
+	if err = finishFile(f, json.NewEncoder(f).Encode(record)); err != nil {
 		return err
 	}
-	if err = os.Rename(f.Name(), path); err != nil {
-		return err
-	}
-	if goruntime.GOOS != "windows" {
-		d, err := os.Open(dir)
-		if err != nil {
-			return err
-		}
-		defer d.Close()
-		return d.Sync()
-	}
-	return nil
+	return moveDurably(f.Name(), path)
 }
 
 func (m *Manager) managedOrigin(name string, meta PluginMetaRecord) (bundleOrigin, error) {
@@ -214,10 +198,15 @@ func (m *Manager) promoteRollback(j swapIntent) error {
 		if err := j.Previous.checkPrevious(name, staged); err != nil {
 			return err
 		}
-		if err := os.RemoveAll(backup); err != nil {
-			return err
+		// Keep the displaced pair under this journal until its successor
+		// has landed and passed verification. Every step is replayable.
+		displaced := filepath.Join(filepath.Dir(staged), "previous")
+		for _, suffix := range []string{"", ".json"} {
+			if err := moveIfPresent(backup+suffix, displaced+suffix); err != nil {
+				return err
+			}
 		}
-		if err := os.Rename(staged, backup); err != nil {
+		if err := moveDurably(staged, backup); err != nil {
 			return err
 		}
 	} else if !os.IsNotExist(err) {
@@ -225,7 +214,12 @@ func (m *Manager) promoteRollback(j swapIntent) error {
 	} else if err := j.Previous.checkPrevious(name, backup); err != nil {
 		return err
 	}
-	if err := os.Rename(staged+".json", backup+".json"); err != nil && !os.IsNotExist(err) {
+	if err := moveIfPresent(staged+".json", backup+".json"); err != nil {
+		return err
+	}
+	// The previous attempt may have renamed the receipt but failed to
+	// sync it. Repeat the barrier even when both sources have vanished.
+	if err := syncDir(filepath.Dir(backup)); err != nil {
 		return err
 	}
 	var receipt rollbackReceipt
@@ -245,7 +239,10 @@ func (m *Manager) clearPending(j swapIntent) error {
 			return err
 		}
 	}
-	return os.Remove(m.swapPath("pending", name))
+	if err := syncDir(filepath.Dir(m.swapPath("pending", name))); err != nil {
+		return err
+	}
+	return removeRecord(m.swapPath("pending", name))
 }
 
 func (m *Manager) finishSwap(j swapIntent) error {
@@ -258,7 +255,7 @@ func (m *Manager) finishSwap(j swapIntent) error {
 			return err
 		}
 	} else if j.Rollback {
-		if err := os.Remove(m.swapPath("rollback", name)); err != nil && !os.IsNotExist(err) {
+		if err := removeRecord(m.swapPath("rollback", name)); err != nil {
 			return err
 		}
 	}
@@ -430,6 +427,9 @@ func (m *Manager) recoverSwap(ctx context.Context, name string) error {
 		}
 	}
 	if previousInPlace {
+		if err := syncDir(filepath.Dir(target)); err != nil {
+			return err
+		}
 		if err := j.Previous.checkPrevious(name, target); err != nil {
 			return err
 		}
@@ -448,12 +448,12 @@ func (m *Manager) recoverSwap(ctx context.Context, name string) error {
 			}
 			dest = filepath.Join(m.stateDir(), "rollback", name)
 		}
-		if err := os.Rename(target, dest); err != nil {
+		if err := moveDurably(target, dest); err != nil {
 			return err
 		}
 	}
 	if j.Previous != nil {
-		if err := os.Rename(old, target); err != nil {
+		if err := moveDurably(old, target); err != nil {
 			return err
 		}
 	}
@@ -497,6 +497,12 @@ func (m *Manager) swap(ctx context.Context, source string, j swapIntent, enabled
 		return err
 	}
 	var receipt rollbackReceipt
+	// A replacement can remove the last public copy of a legacy secret,
+	// even if the incoming schema no longer declares it. Complete any
+	// outstanding import before creating a sanitized rollback receipt.
+	if err := m.flushLegacyConfig(ctx, name); err != nil {
+		return err
+	}
 	if j.Previous != nil && !j.Rollback && j.Previous.TreeSHA != "" {
 		j.Staged = true
 		receipt.bundleOrigin = *j.Previous
@@ -508,7 +514,7 @@ func (m *Manager) swap(ctx context.Context, source string, j swapIntent, enabled
 		}
 	}
 	old := m.outgoingPath(j)
-	if err := os.MkdirAll(filepath.Dir(old), 0700); err != nil {
+	if err := ensureDir(filepath.Dir(old), 0700); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -522,20 +528,45 @@ func (m *Manager) swap(ctx context.Context, source string, j swapIntent, enabled
 			return errors.Join(err, m.clearPending(j))
 		}
 	}
-	if j.Previous != nil {
-		if err := os.Rename(target, old); err != nil {
-			return errors.Join(err, m.clearPending(j))
-		}
-	}
-	if err := os.Rename(source, target); err != nil {
-		if j.Previous != nil {
-			if restore := os.Rename(old, target); restore != nil {
-				return errors.Join(err, restore)
+	// A rename can succeed before syncing its parents fails. Remember
+	// what moved so we never delete a still-needed journal on that path.
+	var movedOld, movedNew bool
+	restoreTrees := func() error {
+		if movedNew {
+			if err := moveDurably(target, source); err != nil {
+				return err
 			}
+		}
+		if movedOld {
+			if err := moveDurably(old, target); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	publish := func() error {
+		if j.Previous != nil {
+			if err := os.Rename(target, old); err != nil {
+				return err
+			}
+			movedOld = true
+			if err := syncRename(target, old); err != nil {
+				return err
+			}
+		}
+		if err := os.Rename(source, target); err != nil {
+			return err
+		}
+		movedNew = true
+		return syncRename(source, target)
+	}
+	if err := publish(); err != nil {
+		if restore := restoreTrees(); restore != nil {
+			return errors.Join(err, restore)
 		}
 		return errors.Join(err, m.clearPending(j))
 	}
-	m.stopRuntime(name)
+	m.stopRuntime(name, true)
 	load := func(origin bundleOrigin, restore bool) error {
 		if origin.Blocked {
 			return ErrDigestMismatch
@@ -564,16 +595,20 @@ func (m *Manager) swap(ctx context.Context, source string, j swapIntent, enabled
 			return err
 		}
 		failure := fmt.Errorf("plugin activation failed: %w", err)
-		if err := os.Rename(target, source); err != nil {
+		if err := restoreTrees(); err != nil {
 			return errors.Join(failure, err)
 		}
 		if j.Previous == nil {
 			m.removeInstance(name)
 		} else {
-			if err := os.Rename(old, target); err != nil {
-				return errors.Join(failure, err)
+			if restoreErr := load(*j.Previous, true); restoreErr != nil {
+				failure = errors.Join(failure, restoreErr)
+				m.mu.Lock()
+				if inst := m.instances[name]; inst != nil {
+					inst.state, inst.health, inst.lastErr = "error", "error", failure.Error()
+				}
+				m.mu.Unlock()
 			}
-			failure = errors.Join(failure, load(*j.Previous, true))
 		}
 		return errors.Join(failure, m.clearPending(j))
 	}

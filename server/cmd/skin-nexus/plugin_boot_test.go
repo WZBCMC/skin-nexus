@@ -50,6 +50,22 @@ func waitPluginJob(t *testing.T, q *jobs.Store, id string) jobs.Job {
 	}
 }
 
+type retirementBarrier struct {
+	pluginAccount
+	entered  chan struct{}
+	draining <-chan struct{}
+}
+
+func (a retirementBarrier) DeletePlayer(ctx context.Context, uid, pid int64, meta plugin.AccountCallMeta) error {
+	close(a.entered)
+	select {
+	case <-a.draining:
+		return a.pluginAccount.DeletePlayer(ctx, uid, pid, meta)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func TestRestoredDeletionWaitsForUnion(t *testing.T) {
 	db := pluginDatabase(t)
 	ctx := t.Context()
@@ -71,7 +87,8 @@ func TestRestoredDeletionWaitsForUnion(t *testing.T) {
 	b.UnionTasks = jobs.NewBackground(1, 1)
 	defer b.UnionTasks.Shutdown(ctx)
 	b.Account = &account.Service{Store: db, CheckGuard: m.CheckGuard, UnionRetire: b.SyncProfileDelete}
-	m.SetAccountService(pluginAccount{svc: b.Account, signer: m.PluginSigner})
+	entered, draining := make(chan struct{}), make(chan struct{})
+	m.SetAccountService(retirementBarrier{pluginAccount{svc: b.Account, signer: m.PluginSigner}, entered, draining})
 	// Cross a complete production polling interval with an account bridge
 	// but no outbound yet. The direct worker test also drives this tick.
 	<-time.After(1100 * time.Millisecond)
@@ -90,10 +107,38 @@ func TestRestoredDeletionWaitsForUnion(t *testing.T) {
 	}
 	b.MountUnion(out, nil, nil)
 	close(ready)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("restored job did not enter account bridge")
+	}
+	// Admit a host hook to observe the production shutdown signal. The
+	// claimed job cannot enter its deletion transaction before that signal.
+	hooked := make(chan struct{})
+	if err := m.Bus().OnUserLifecycle(func(inner context.Context, _ plugin.UserLifecycleEvent) error {
+		close(hooked)
+		<-inner.Done()
+		if inner.Err() == context.Canceled {
+			close(draining)
+		}
+		return nil
+	}, plugin.HostOptions{TimeoutMS: 1000}); err != nil {
+		t.Fatal(err)
+	}
+	m.EmitUserLifecycle(ctx, plugin.UserLifecycleEvent{})
+	select {
+	case <-hooked:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown observer did not start")
+	}
+	grace, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	if err := b.UnionTasks.DrainAfter(grace, func() error { return m.Shutdown(grace) }); err != nil || grace.Err() != nil {
+		t.Fatal("producer drain", err, grace.Err())
+	}
 	if j := waitPluginJob(t, q, "retire"); j.State != "done" || j.Attempts != 0 {
 		t.Fatal("delete job", j.State, j.LastError)
 	}
-	b.UnionTasks.Shutdown(ctx)
 	select {
 	case request := <-sent:
 		if request != "DELETE /profile/"+uuid || len(sent) != 0 {

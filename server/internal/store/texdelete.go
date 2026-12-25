@@ -134,9 +134,17 @@ func (m *Mysql) WithHashLock(ctx context.Context, hash string, fn func(context.C
 	// connection to the next caller, so releasing it is not optional. Deferred
 	// in this order: release first, then return the connection.
 	defer func() {
-		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		// Preserve time for returning a committed result to JS. Do not give
+		// cleanup a fresh execution window after cancellation.
+		budget := 5 * time.Second
+		if deadline, ok := ctx.Deadline(); ok {
+			budget = min(budget, time.Until(deadline)/2)
+		}
+		releaseCtx, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
-		if _, err := conn.ExecContext(releaseCtx, m.db.Bind(release), name); err != nil {
+		var released sql.NullInt64
+		err := conn.QueryRowContext(releaseCtx, m.db.Bind(release), name).Scan(&released)
+		if err != nil || !released.Valid || released.Int64 != 1 {
 			// A session with an unreleased advisory lock must never reenter the pool.
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}

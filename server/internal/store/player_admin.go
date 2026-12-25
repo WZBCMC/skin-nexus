@@ -213,35 +213,56 @@ func lockPlayer(ctx context.Context, tx *dbx.Tx, pid int64) error {
 // and the client falls back to profile selection. Returns the (uuid, name)
 // pair captured BEFORE deletion for the best-effort union hub announcement.
 func (m *Mysql) AdminDeletePlayer(ctx context.Context, pid int64) (uuid, name string, err error) {
-	tx, err := m.db.BeginTx(ctx, nil)
+	return m.deletePlayer(ctx, pid, 0)
+}
+
+// DeleteOwnedPlayer hides missing and transferred players alike. Only the
+// explicit administrative operation can omit the owner constraint.
+func (m *Mysql) DeleteOwnedPlayer(ctx context.Context, pid, uid int64) (string, string, error) {
+	if uid <= 0 {
+		return "", "", ErrNotFound
+	}
+	return m.deletePlayer(ctx, pid, uid)
+}
+
+func (m *Mysql) deletePlayer(ctx context.Context, pid, owner int64) (string, string, error) {
+	var uuid, name string
+	err := m.identityTx(ctx, func(tx *dbx.Tx) error {
+		var err error
+		uuid, name, err = deletePlayerTx(ctx, tx, pid, owner)
+		return err
+	})
 	if err != nil {
 		return "", "", err
 	}
-	defer tx.Rollback()
-	if err := lockPlayer(ctx, tx, pid); err != nil {
+	return uuid, name, nil
+}
+
+func deletePlayerTx(ctx context.Context, tx *dbx.Tx, pid, owner int64) (string, string, error) {
+	var uid int64
+	var name string
+	err := tx.QueryRowContext(ctx, "SELECT uid,name FROM players WHERE id=?"+tx.Engine().LockSQL(), pid).Scan(&uid, &name)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && owner != 0 && uid != owner {
+		return "", "", ErrNotFound
+	}
+	if err != nil {
 		return "", "", err
 	}
-	if err = tx.QueryRowContext(ctx,
-		`SELECT COALESCE(u.uuid,''), p.name FROM players p
-		 LEFT JOIN uuid_map u ON u.player_id = p.id WHERE p.id = ?`, pid).
-		Scan(&uuid, &name); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			err = ErrNotFound
-		}
+	retired, err := deletePlayerMappings(ctx, tx, map[int64]string{pid: name})
+	if err != nil {
 		return "", "", err
 	}
-	stmts := []string{
-		`DELETE FROM uuid_map WHERE player_id = ?`,
+	for _, q := range []string{
 		`UPDATE ygg_tokens SET selected_pid = NULL WHERE selected_pid = ?`,
 		`DELETE FROM players WHERE id = ?`,
-	}
-	for _, q := range stmts {
+	} {
 		if _, err := tx.ExecContext(ctx, q, pid); err != nil {
 			return "", "", err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return "", "", err
+	var uuid string
+	if len(retired) > 0 {
+		uuid = retired[0][0]
 	}
 	return uuid, name, nil
 }

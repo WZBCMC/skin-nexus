@@ -421,6 +421,17 @@ func IsDuplicateKey(err error) bool {
 		strings.Contains(msg, "duplicate key value violates unique constraint") // PostgreSQL
 }
 
+// IsTransactionConflict identifies server-reported aborts. A disconnect
+// during COMMIT is deliberately excluded: its outcome is unknown.
+func IsTransactionConflict(err error) bool {
+	var me *mysql.MySQLError
+	if errors.As(err, &me) {
+		return me.Number == 1213
+	}
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && (pe.Code == "40P01" || pe.Code == "40001")
+}
+
 // returningID is the clause the non-MySQL engines need to read a generated key
 // back: pgx refuses LastInsertId entirely and SQLite only answers it correctly
 // when the row really used the rowid. Every generated-key table in this project

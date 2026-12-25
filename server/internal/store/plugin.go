@@ -2,10 +2,14 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
-	"skin-nexus/server/internal/dialect"
+	"strings"
 	"time"
+
+	"skin-nexus/server/internal/dialect"
 )
 
 // PluginMeta mirrors one plugin_meta row. Manifest/Config are raw JSON so the
@@ -173,11 +177,33 @@ func (m *Mysql) SetPluginConfig(ctx context.Context, name string, config []byte)
 	return err
 }
 
+// Nested paths already use ~nested:<hex>. Use a disjoint part of the
+// reserved namespace for literal top-level names. Only lowercase ASCII
+// digests participate in new upserts, even under a folding SQL collation.
+func secretStorageKey(key string) string {
+	if strings.HasPrefix(key, "~nested:") {
+		return key
+	}
+	sum := sha256.Sum256([]byte(key))
+	return "~nested:top:" + hex.EncodeToString(sum[:])
+}
+
+func (m *Mysql) secretKeyColumn() string {
+	if m.Engine() == dialect.MySQL {
+		// A legacy name must match byte for byte, including trailing spaces.
+		return "BINARY k"
+	}
+	return "k"
+}
+
 func (m *Mysql) GetPluginSecret(ctx context.Context, plugin, key string) (*PluginSecret, error) {
 	var s PluginSecret
+	stored := secretStorageKey(key)
+	col := m.secretKeyColumn()
 	err := m.db.Statements(ctx).QueryRowContext(ctx,
-		`SELECT ciphertext, nonce, key_version FROM plugin_secrets WHERE plugin=? AND k=?`,
-		plugin, key).Scan(&s.Ciphertext, &s.Nonce, &s.KeyVersion)
+		`SELECT ciphertext, nonce, key_version FROM plugin_secrets WHERE plugin=? AND `+col+
+			` IN (?,?) ORDER BY CASE WHEN `+col+`=? THEN 0 ELSE 1 END LIMIT 1`,
+		plugin, stored, key, stored).Scan(&s.Ciphertext, &s.Nonce, &s.KeyVersion)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -198,12 +224,17 @@ func (m *Mysql) SetPluginSecret(ctx context.Context, plugin, key string, s Plugi
 	if err != nil {
 		return err
 	}
-	_, err = m.db.Statements(ctx).ExecContext(ctx, q, plugin, key, s.Ciphertext, s.Nonce, s.KeyVersion, m.now().UTC())
+	stored := secretStorageKey(key)
+	stmt := m.db.Statements(ctx)
+	_, err = stmt.ExecContext(ctx, q, plugin, stored, s.Ciphertext, s.Nonce, s.KeyVersion, m.now().UTC())
+	if err == nil && stored != key {
+		_, err = stmt.ExecContext(ctx, `DELETE FROM plugin_secrets WHERE plugin=? AND `+m.secretKeyColumn()+`=?`, plugin, key)
+	}
 	return err
 }
 
 func (m *Mysql) DeletePluginSecret(ctx context.Context, plugin, key string) error {
-	_, err := m.db.Statements(ctx).ExecContext(ctx, `DELETE FROM plugin_secrets WHERE plugin=? AND k=?`, plugin, key)
+	_, err := m.db.Statements(ctx).ExecContext(ctx, `DELETE FROM plugin_secrets WHERE plugin=? AND `+m.secretKeyColumn()+` IN (?,?)`, plugin, secretStorageKey(key), key)
 	return err
 }
 

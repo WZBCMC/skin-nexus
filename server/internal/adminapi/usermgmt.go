@@ -188,21 +188,8 @@ func (b *Backend) handleUserDelete(w http.ResponseWriter, r *http.Request) {
 		writeGuard(w, reason)
 		return
 	}
-	// Union profile lifecycle: the (uuid, name) pairs must be captured BEFORE
-	// DeleteUser — the transaction removes the players and their uuid_map
-	// rows. Best-effort: a lookup failure just skips the hub announcement
-	// (DeleteUser itself must not be blocked by union bookkeeping).
-	var players [][2]string
-	if b.OnUserDeleted != nil {
-		if ps, err := b.Store.PlayersByUID(r.Context(), id); err == nil {
-			for _, p := range ps {
-				if p.UUID != "" { // no uuid_map row => no union identity to retire
-					players = append(players, [2]string{p.UUID, p.Name})
-				}
-			}
-		}
-	}
-	if err := b.Store.DeleteUser(r.Context(), id); errors.Is(err, store.ErrNotFound) {
+	players, err := b.Store.DeleteUserReturningProfiles(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
 		writeErrCode(w, http.StatusNotFound, "user not found", i18n.MsgUserNotFound)
 		return
 	} else if err != nil {

@@ -447,7 +447,7 @@ func TestJSRegistrationSealedDuringDispatch(t *testing.T) {
 		}
 	}()
 	for range 100 {
-		if code, got := rt.callRoute(t.Context(), rt.routes[0], map[string]any{}, nil); code != 200 || got != int64(3) {
+		if code, got := rt.callRoute(t.Context(), rt.routes[0], map[string]any{}, nil); code != 200 || string(got) != "3" {
 			t.Errorf("registration result: %d %v", code, got)
 			break
 		}

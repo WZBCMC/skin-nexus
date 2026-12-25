@@ -254,3 +254,7 @@ func TestPluginKVAndDocsAreCaseSensitive(t *testing.T) {
 		t.Fatalf("prefix Do -> %+v err=%v, want only Doc", docs, err)
 	}
 }
+
+func TestIntegrationSecretKeyCaseAndLegacy(t *testing.T) {
+	testSecretKeyCaseAndLegacy(t, openTestStore(t))
+}

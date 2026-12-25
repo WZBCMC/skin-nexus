@@ -73,7 +73,11 @@ func (m *Mysql) RemapUUIDs(ctx context.Context, remap map[string]string) (applie
 	// snapshot and classify the newly occupied destination in sorted order.
 	ordered := slices.Sorted(maps.Keys(ids))
 	for attempt := 0; ; attempt++ {
-		applied, err = m.applyRemap(ctx, pairs, ordered)
+		err = m.identityTx(ctx, func(tx *dbx.Tx) error {
+			var err error
+			applied, err = applyRemap(ctx, tx, pairs, ordered)
+			return err
+		})
 		if err == nil {
 			return applied, len(keys) - applied, nil
 		}
@@ -85,43 +89,18 @@ func (m *Mysql) RemapUUIDs(ctx context.Context, remap map[string]string) (applie
 
 type uuidMove struct{ from, to string }
 
-func (m *Mysql) applyRemap(ctx context.Context, pairs []uuidMove, ids []string) (int, error) {
-	tx, err := m.db.BeginTx(ctx, nil)
+func applyRemap(ctx context.Context, tx *dbx.Tx, pairs []uuidMove, ids []string) (int, error) {
+	locked, err := lockRemapRows(ctx, tx, ids)
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
-	// Track each row by its original UUID. An orphan occupies a destination
-	// but is never a source. Lock in canonical order across all chunks.
-	occupied := make(map[string]string, len(ids))
-	for chunk := range slices.Chunk(ids, 800) {
-		args := make([]any, len(chunk))
-		for i, id := range chunk {
-			args[i] = id
-		}
-		rows, err := tx.QueryContext(ctx, `SELECT uuid, player_id IS NOT NULL FROM uuid_map WHERE uuid IN `+
-			dialect.Placeholders(len(chunk))+` ORDER BY uuid`+tx.Engine().LockSQL(), args...)
-		if err != nil {
-			return 0, err
-		}
-		for rows.Next() {
-			var id string
-			var mapped bool
-			if err := rows.Scan(&id, &mapped); err != nil {
-				rows.Close()
-				return 0, err
-			}
-			id = strings.ToLower(id)
-			occupied[id] = ""
-			if mapped {
-				occupied[id] = id
-			}
-		}
-		if err := rows.Close(); err != nil {
-			return 0, err
-		}
-		if err := rows.Err(); err != nil {
-			return 0, err
+	// An orphan occupies a destination but is never a source.
+	occupied := make(map[string]string, len(locked))
+	for id, pid := range locked {
+		id = strings.ToLower(id)
+		occupied[id] = ""
+		if pid.Valid {
+			occupied[id] = id
 		}
 	}
 	// Simulate each input pair in raw-key order, even when one row moves
@@ -164,7 +143,7 @@ func (m *Mysql) applyRemap(ctx context.Context, pairs []uuidMove, ids []string) 
 			return 0, err
 		}
 	}
-	return applied, tx.Commit()
+	return applied, nil
 }
 
 // Three binds per move, below even SQLite's older 999-parameter limit.
@@ -199,18 +178,25 @@ func writeUUIDMoves(ctx context.Context, tx *dbx.Tx, moves []uuidMove) error {
 // already mapped locally (merge needs a human), ErrNotFound when the me row
 // is gone.
 func (m *Mysql) ConvergeUUID(ctx context.Context, me, target string) error {
-	res, err := m.db.ExecContext(ctx,
-		`UPDATE uuid_map SET uuid = ? WHERE uuid = ? AND player_id IS NOT NULL`, target, me)
-	if err != nil {
-		if isDupKey(err) {
-			return ErrUUIDConflict
+	ids := []string{me, target}
+	slices.Sort(ids)
+	err := m.identityTx(ctx, func(tx *dbx.Tx) error {
+		if _, err := lockRemapRows(ctx, tx, slices.Compact(ids)); err != nil {
+			return err
 		}
-		return err
+		res, err := tx.ExecContext(ctx, `UPDATE uuid_map SET uuid = ? WHERE uuid = ? AND player_id IS NOT NULL`, target, me)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+	if isDupKey(err) {
+		return ErrUUIDConflict
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return err
 }
 
 // normalizeUUID canonicalizes to the uuid_map contract: 32 lowercase hex,
