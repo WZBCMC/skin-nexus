@@ -78,8 +78,11 @@ func TestFailedUpgradePreservesSQLActivation(t *testing.T) {
 	var buf bytes.Buffer
 	z := zip.NewWriter(&buf)
 	for name, data := range map[string]string{
-		"plugin.json": `{"name":"sample","version":"2.0.0","hookApi":2,"entrypoint":"index.js","permissions":["store:docs","store:kv"],"store":{"schemaVersion":2,"collections":{"rows":{}}}}`,
-		"index.js":    `skin.store.onUpgrade(function(){skin.store.kv.set("schema","2");skin.store.collection("rows").put("new",{v:2})})`,
+		"plugin.json": `{"name":"sample","version":"2.0.0","hookApi":2,"entrypoint":"index.js","permissions":["store:docs","store:kv","schedule:jobs"],"jobs":[{"name":"run"}],"store":{"schemaVersion":2,"collections":{"rows":{}}}}`,
+		"index.js": `skin.jobs.register("run",function(){return {done:true}})
+		skin.store.kv.set("schema","candidate")
+		skin.store.collection("rows").put("entry",{v:2})
+		skin.store.onUpgrade(function(){skin.store.kv.set("schema","2");skin.store.collection("rows").put("new",{v:2})})`,
 	} {
 		w, err := z.Create(name)
 		if err != nil {

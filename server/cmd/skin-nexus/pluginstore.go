@@ -178,3 +178,7 @@ func (p pluginStore) CreateInstallTx(ctx context.Context, tx plugin.InstallTxRec
 func (p pluginStore) UpdateInstallTx(ctx context.Context, id, state, errText string) error {
 	return p.st.UpdateInstallTx(ctx, id, state, errText)
 }
+
+func (p pluginStore) InstallTxState(ctx context.Context, id string) (string, error) {
+	return p.st.InstallTxState(ctx, id)
+}

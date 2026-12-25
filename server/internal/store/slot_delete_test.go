@@ -158,12 +158,18 @@ func checkSlotAndDelete(t *testing.T, s *Mysql) {
 	if _, err := s.AddClosetEntry(ctx, uid, shared, ""); err != nil {
 		t.Fatal(err)
 	}
+	if rows, count, err := s.WearableTextures(ctx, uid, "cape", "", 10, 0); err != nil || count != 1 || len(rows) != 1 || rows[0].ID != shared {
+		t.Fatal("public item missing from picker", rows, count, err)
+	}
 	hidden := false
 	if err := s.UpdateTextureMeta(ctx, shared, other, TextureMetaPatch{Public: &hidden}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.SetPlayerSlotFromCloset(ctx, pid, uid, "cape", shared); !errors.Is(err, ErrForbidden) {
 		t.Fatal("visibility change ignored", err)
+	}
+	if rows, count, err := s.WearableTextures(ctx, uid, "cape", "", 10, 0); err != nil || count != 0 || len(rows) != 0 {
+		t.Fatal("private item in picker", rows, count, err)
 	}
 	if err := s.SetPlayerSlot(ctx, pid, 0, "cape", shared); err != nil {
 		t.Fatal("admin curation failed", err)

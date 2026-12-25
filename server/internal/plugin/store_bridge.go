@@ -39,7 +39,7 @@ func (rt *runtime) requireStore(kv bool) *storeService {
 
 func (rt *runtime) storeKVGet(call goja.FunctionCall) goja.Value {
 	s := rt.requireStore(true)
-	v, ok, err := s.kvGet(call.Argument(0).String())
+	v, ok, err := s.kvGet(rt.executionCtx, call.Argument(0).String())
 	if err != nil {
 		rt.throw(err)
 	}
@@ -65,7 +65,7 @@ func (rt *runtime) storeKVSet(call goja.FunctionCall) goja.Value {
 			}
 		}
 	}
-	if err := s.kvSet(call.Argument(0).String(), call.Argument(1).String(), ttl); err != nil {
+	if err := s.kvSet(rt.executionCtx, call.Argument(0).String(), call.Argument(1).String(), ttl); err != nil {
 		rt.throw(err)
 	}
 	return rt.vm.ToValue(true)
@@ -73,7 +73,7 @@ func (rt *runtime) storeKVSet(call goja.FunctionCall) goja.Value {
 
 func (rt *runtime) storeKVDelete(call goja.FunctionCall) goja.Value {
 	s := rt.requireStore(true)
-	if err := s.kvDelete(call.Argument(0).String()); err != nil {
+	if err := s.kvDelete(rt.executionCtx, call.Argument(0).String()); err != nil {
 		rt.throw(err)
 	}
 	return rt.vm.ToValue(true)
@@ -82,7 +82,7 @@ func (rt *runtime) storeKVDelete(call goja.FunctionCall) goja.Value {
 func (rt *runtime) storeKVList(call goja.FunctionCall) goja.Value {
 	s := rt.requireStore(true)
 	prefix, limit := storeListArgs(rt.vm, call.Argument(0))
-	rows, err := s.kvList(prefix, limit)
+	rows, err := s.kvList(rt.executionCtx, prefix, limit)
 	if err != nil {
 		rt.throw(err)
 	}
@@ -119,7 +119,7 @@ func (rt *runtime) storeCollection(call goja.FunctionCall) goja.Value {
 	}
 	return rt.vm.ToValue(map[string]interface{}{
 		"get": func(c goja.FunctionCall) goja.Value {
-			v, ok, err := s.docGet(name, c.Argument(0).String())
+			v, ok, err := s.docGet(rt.executionCtx, name, c.Argument(0).String())
 			if err != nil {
 				rt.throw(err)
 			}
@@ -129,20 +129,20 @@ func (rt *runtime) storeCollection(call goja.FunctionCall) goja.Value {
 			return rt.vm.ToValue(v)
 		},
 		"put": func(c goja.FunctionCall) goja.Value {
-			if err := s.docPut(name, c.Argument(0).String(), c.Argument(1).Export()); err != nil {
+			if err := s.docPut(rt.executionCtx, name, c.Argument(0).String(), c.Argument(1).Export()); err != nil {
 				rt.throw(err)
 			}
 			return rt.vm.ToValue(true)
 		},
 		"delete": func(c goja.FunctionCall) goja.Value {
-			if err := s.docDelete(name, c.Argument(0).String()); err != nil {
+			if err := s.docDelete(rt.executionCtx, name, c.Argument(0).String()); err != nil {
 				rt.throw(err)
 			}
 			return rt.vm.ToValue(true)
 		},
 		"list": func(c goja.FunctionCall) goja.Value {
 			prefix, limit := storeListArgs(rt.vm, c.Argument(0))
-			rows, err := s.docList(name, prefix, limit)
+			rows, err := s.docList(rt.executionCtx, name, prefix, limit)
 			if err != nil {
 				rt.throw(err)
 			}
@@ -191,12 +191,6 @@ func (rt *runtime) runMigrations(ctx context.Context, from, to int) error {
 	fn := rt.installFn
 	if from > 0 {
 		fn = rt.upgradeFn
-	}
-	// All VM bridges (including handles captured by the entrypoint) use
-	// this service. No VM has been published yet.
-	if rt.store != nil {
-		rt.store.activation = ctx
-		defer func() { rt.store.activation = nil }()
 	}
 	payload := map[string]any{"from": from, "to": to}
 	_, err := rt.withContextTimeout(ctx, 5*time.Second, func() (goja.Value, error) {

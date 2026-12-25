@@ -97,7 +97,7 @@ type WearableRow struct {
 	Name     string // the texture's own description
 }
 
-// WearableTextures is the set a player may wear: exactly the user's closet.
+// WearableTextures returns closet entries still visible to the wearer.
 // Blessing gates the skin picker on the closet (PlayerController), and this
 // project keeps that single concept — an own upload reaches the picker because
 // upload collects it (and migration 0022 collected the history), not because
@@ -134,7 +134,7 @@ func (m *Mysql) WearableTextures(ctx context.Context, uid int64, typ, q string, 
 	// because ids are unique.
 	better := `(` + named("b.item_name") + ` < ` + named("c.item_name") + ` OR (` +
 		named("b.item_name") + ` = ` + named("c.item_name") + ` AND b.id > c.id))`
-	where := `c.user_uid = ? AND t.type = ? AND NOT EXISTS (` +
+	where := `c.user_uid = ? AND t.type = ? AND (t.public = 1 OR t.uid = c.user_uid) AND NOT EXISTS (` +
 		`SELECT 1 FROM user_closet b WHERE b.user_uid = c.user_uid AND b.texture_tid = c.texture_tid AND ` +
 		better + `)`
 	args := []any{uid, typ}

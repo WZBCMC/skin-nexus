@@ -143,10 +143,6 @@ func (rt *runtime) wrapGuard(fn goja.Callable, d time.Duration) guardFn {
 	return func(ctx context.Context, p EventPayload) (GuardDecision, error) {
 		var result any
 		_, err := rt.withContextTimeout(ctx, d, func() (goja.Value, error) {
-			guardCtx, cancel := context.WithTimeout(ctx, d)
-			defer cancel()
-			rt.routeCtx = guardCtx
-			defer func() { rt.routeCtx = nil }()
 			val, err := fn(goja.Undefined(), rt.vm.ToValue(payloadMap(p)))
 			if err == nil && val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
 				result = val.Export()

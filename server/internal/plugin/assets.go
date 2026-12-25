@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -79,59 +81,12 @@ func (m *Manager) AssetHandler(theme ThemeHead) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		m.mu.RLock()
-		inst, ok := m.instances[name]
-		enabled := ok && inst.enabled && inst.info.UI != nil && inst.info.UI.Assets != ""
-		var root, assets string
-		if enabled {
-			root = inst.info.Dir
-			assets = inst.info.UI.Assets
-		}
-		m.mu.RUnlock()
-		if !enabled {
+		data, st := m.readAsset(r.Context(), name, rel)
+		if st == nil {
 			http.NotFound(w, r)
 			return
 		}
-		// Validate the decoded URL before any path normalization can erase "..".
-		// Keep the filesystem anchored to handles. EvalSymlinks walks unrelated
-		// ancestors (including Windows reparse points) and leaves a check/open race.
-		assets = strings.TrimSuffix(assets, "/")
-		if !fs.ValidPath(rel) || !fs.ValidPath(assets) || assets == "." ||
-			strings.ContainsAny(rel, "\\:") || strings.ContainsAny(assets, "\\:") ||
-			strings.ContainsFunc(rel, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
-			http.NotFound(w, r)
-			return
-		}
-		dir, err := os.OpenRoot(root)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		defer dir.Close()
-		base, err := dir.OpenRoot(filepath.FromSlash(assets))
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		defer base.Close()
-		nameOnDisk := filepath.FromSlash(rel)
-		lst, err := base.Lstat(nameOnDisk)
-		if err != nil || !lst.Mode().IsRegular() || lst.Size() > maxAssetBytes {
-			http.NotFound(w, r)
-			return
-		}
-		f, err := base.Open(nameOnDisk)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		defer f.Close()
-		st, err := f.Stat()
-		if err != nil || !os.SameFile(lst, st) || !st.Mode().IsRegular() || st.Size() > maxAssetBytes {
-			http.NotFound(w, r)
-			return
-		}
-		ctype := mime.TypeByExtension(filepath.Ext(nameOnDisk))
+		ctype := mime.TypeByExtension(filepath.Ext(rel))
 		if ctype == "" {
 			ctype = "application/octet-stream"
 		}
@@ -150,24 +105,91 @@ func (m *Manager) AssetHandler(theme ThemeHead) http.Handler {
 		// also what makes a theme switch take effect on the next load.
 		w.Header().Set("Cache-Control", "public, max-age=0, must-revalidate")
 		if frag, ok := themeFragment(theme, r, st.Size(), isHTML); ok {
-			data, err := io.ReadAll(io.LimitReader(f, maxInjectBytes+1))
-			if err == nil && len(data) <= maxInjectBytes {
-				if out, done := injectHead(string(data), frag); done {
-					// The active theme can change without touching the HTML file.
-					w.Header().Set("ETag", fmt.Sprintf(`W/"%x"`, sha256.Sum256([]byte(out))))
-					http.ServeContent(w, r, "", time.Time{}, strings.NewReader(out))
-					return
-				}
-			}
-			// Unreadable or head-less: fall through and serve what is on disk.
-			if _, err := f.Seek(0, io.SeekStart); err != nil {
-				http.Error(w, "asset unreadable", http.StatusInternalServerError)
+			if out, done := injectHead(string(data), frag); done {
+				w.Header().Set("ETag", fmt.Sprintf(`W/"%x"`, sha256.Sum256([]byte(out))))
+				http.ServeContent(w, r, "", time.Time{}, strings.NewReader(out))
 				return
 			}
 		}
 		w.Header().Set("ETag", fmt.Sprintf(`W/"%x-%x"`, st.ModTime().UnixNano(), st.Size()))
-		http.ServeContent(w, r, filepath.Base(nameOnDisk), st.ModTime(), io.NewSectionReader(f, 0, st.Size()))
+		http.ServeContent(w, r, filepath.Base(rel), st.ModTime(), bytes.NewReader(data))
 	})
+}
+
+// Admission and beginChange share the registry lock. A writer waits only
+// for bounded disk reads of its own generation. All Windows handles close
+// before it renames the directory, independent of client and theme latency.
+func (m *Manager) readAsset(ctx context.Context, name, rel string) ([]byte, fs.FileInfo) {
+	var root, assets string
+	for {
+		m.mu.Lock()
+		if change := m.changing[name]; change != nil {
+			m.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, nil
+			case <-change:
+				continue
+			}
+		}
+		inst := m.instances[name]
+		if inst == nil || !inst.enabled || inst.info.UI == nil || inst.info.UI.Assets == "" {
+			m.mu.Unlock()
+			return nil, nil
+		}
+		root, assets = inst.info.Dir, inst.info.UI.Assets
+		if m.assetReaders == nil {
+			m.assetReaders = make(map[string]*sync.WaitGroup)
+		}
+		readers := m.assetReaders[name]
+		if readers == nil {
+			readers = new(sync.WaitGroup)
+			m.assetReaders[name] = readers
+		}
+		readers.Add(1)
+		m.mu.Unlock()
+		defer readers.Done()
+		break
+	}
+	// Validate the decoded URL before any path normalization can erase "..".
+	// Keep the filesystem anchored to handles. EvalSymlinks walks unrelated
+	// ancestors (including Windows reparse points) and leaves a check/open race.
+	assets = strings.TrimSuffix(assets, "/")
+	if !fs.ValidPath(rel) || !fs.ValidPath(assets) || assets == "." ||
+		strings.ContainsAny(rel, "\\:") || strings.ContainsAny(assets, "\\:") ||
+		strings.ContainsFunc(rel, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		return nil, nil
+	}
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, nil
+	}
+	defer dir.Close()
+	base, err := dir.OpenRoot(filepath.FromSlash(assets))
+	if err != nil {
+		return nil, nil
+	}
+	defer base.Close()
+	nameOnDisk := filepath.FromSlash(rel)
+	lst, err := base.Lstat(nameOnDisk)
+	if err != nil || !lst.Mode().IsRegular() || lst.Size() > maxAssetBytes {
+		return nil, nil
+	}
+	f, err := base.Open(nameOnDisk)
+	if err != nil {
+		return nil, nil
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !os.SameFile(lst, st) || !st.Mode().IsRegular() || st.Size() > maxAssetBytes {
+		return nil, nil
+	}
+
+	data := make([]byte, st.Size())
+	if _, err := io.ReadFull(f, data); err != nil {
+		return nil, nil
+	}
+	return data, st
 }
 
 // themeFragment decides whether this response gets the head injection. Keeping

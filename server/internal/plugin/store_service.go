@@ -22,13 +22,12 @@ const (
 // table name, or host-model access: only the plugin's declared collections and
 // its KV namespace are addressable.
 type storeService struct {
-	st         PlatformStore
-	activation context.Context // only while running a migration before publication
-	plugin     string
-	spec       *StoreSpec
-	allowKV    bool
-	allowDoc   bool
-	maxKeys    int
+	st       PlatformStore
+	plugin   string
+	spec     *StoreSpec
+	allowKV  bool
+	allowDoc bool
+	maxKeys  int
 }
 
 func newStoreService(st PlatformStore, pluginName string, spec *StoreSpec, allowKV, allowDoc bool) *storeService {
@@ -40,14 +39,6 @@ func newStoreService(st PlatformStore, pluginName string, spec *StoreSpec, allow
 		}
 	}
 	return &storeService{st: st, plugin: pluginName, spec: spec, allowKV: allowKV, allowDoc: allowDoc, maxKeys: maxKeys}
-}
-
-func (s *storeService) ctx() (context.Context, context.CancelFunc) {
-	parent := s.activation
-	if parent == nil {
-		parent = context.Background()
-	}
-	return context.WithTimeout(parent, maxStoreTimeout)
 }
 
 func (s *storeService) canKV() bool {
@@ -62,17 +53,17 @@ func (s *storeService) collection(name string) (CollectionSpec, bool) {
 	return c, ok
 }
 
-func (s *storeService) kvGet(key string) (string, bool, error) {
+func (s *storeService) kvGet(ctx context.Context, key string) (string, bool, error) {
 	if !s.canKV() || s.st == nil {
 		return "", false, errors.New("plugin store is not configured")
 	}
-	ctx, cancel := s.ctx()
+	ctx, cancel := context.WithTimeout(ctx, maxStoreTimeout)
 	defer cancel()
 	v, _, ok, err := s.st.GetPluginKV(ctx, s.plugin, "", key)
 	return v, ok, err
 }
 
-func (s *storeService) kvSet(key, value string, ttl *time.Time) error {
+func (s *storeService) kvSet(ctx context.Context, key, value string, ttl *time.Time) error {
 	if !s.canKV() || s.st == nil {
 		return errors.New("plugin store is not configured")
 	}
@@ -82,7 +73,7 @@ func (s *storeService) kvSet(key, value string, ttl *time.Time) error {
 	if len(value) > maxKVValue {
 		return fmt.Errorf("value exceeds %d bytes", maxKVValue)
 	}
-	ctx, cancel := s.ctx()
+	ctx, cancel := context.WithTimeout(ctx, maxStoreTimeout)
 	defer cancel()
 	if _, _, ok, err := s.st.GetPluginKV(ctx, s.plugin, "", key); err != nil {
 		return err
@@ -98,29 +89,29 @@ func (s *storeService) kvSet(key, value string, ttl *time.Time) error {
 	return s.st.SetPluginKV(ctx, s.plugin, "", key, value, ttl)
 }
 
-func (s *storeService) kvDelete(key string) error {
+func (s *storeService) kvDelete(ctx context.Context, key string) error {
 	if !s.canKV() || s.st == nil {
 		return errors.New("plugin store is not configured")
 	}
-	ctx, cancel := s.ctx()
+	ctx, cancel := context.WithTimeout(ctx, maxStoreTimeout)
 	defer cancel()
 	return s.st.DeletePluginKV(ctx, s.plugin, "", key)
 }
 
-func (s *storeService) kvList(prefix string, limit int) ([]KVRecord, error) {
+func (s *storeService) kvList(ctx context.Context, prefix string, limit int) ([]KVRecord, error) {
 	if !s.canKV() || s.st == nil {
 		return nil, errors.New("plugin store is not configured")
 	}
-	ctx, cancel := s.ctx()
+	ctx, cancel := context.WithTimeout(ctx, maxStoreTimeout)
 	defer cancel()
 	return s.st.ListPluginKV(ctx, s.plugin, "", prefix, limit)
 }
 
-func (s *storeService) docGet(coll, id string) (any, bool, error) {
+func (s *storeService) docGet(ctx context.Context, coll, id string) (any, bool, error) {
 	if _, ok := s.collection(coll); !ok {
 		return nil, false, fmt.Errorf("collection %q is not declared", coll)
 	}
-	ctx, cancel := s.ctx()
+	ctx, cancel := context.WithTimeout(ctx, maxStoreTimeout)
 	defer cancel()
 	raw, ok, err := s.st.GetPluginDoc(ctx, s.plugin, coll, id)
 	if err != nil || !ok {
@@ -133,7 +124,7 @@ func (s *storeService) docGet(coll, id string) (any, bool, error) {
 	return v, true, nil
 }
 
-func (s *storeService) docPut(coll, id string, v any) error {
+func (s *storeService) docPut(ctx context.Context, coll, id string, v any) error {
 	spec, ok := s.collection(coll)
 	if !ok {
 		return fmt.Errorf("collection %q is not declared", coll)
@@ -152,7 +143,7 @@ func (s *storeService) docPut(coll, id string, v any) error {
 	if len(raw) > limit {
 		return fmt.Errorf("document exceeds %d bytes", limit)
 	}
-	ctx, cancel := s.ctx()
+	ctx, cancel := context.WithTimeout(ctx, maxStoreTimeout)
 	defer cancel()
 	if _, ok, err := s.st.GetPluginDoc(ctx, s.plugin, coll, id); err != nil {
 		return err
@@ -172,20 +163,20 @@ func (s *storeService) docPut(coll, id string, v any) error {
 	return s.st.PutPluginDoc(ctx, s.plugin, coll, id, raw)
 }
 
-func (s *storeService) docDelete(coll, id string) error {
+func (s *storeService) docDelete(ctx context.Context, coll, id string) error {
 	if _, ok := s.collection(coll); !ok {
 		return fmt.Errorf("collection %q is not declared", coll)
 	}
-	ctx, cancel := s.ctx()
+	ctx, cancel := context.WithTimeout(ctx, maxStoreTimeout)
 	defer cancel()
 	return s.st.DeletePluginDoc(ctx, s.plugin, coll, id)
 }
 
-func (s *storeService) docList(coll, prefix string, limit int) ([]any, error) {
+func (s *storeService) docList(ctx context.Context, coll, prefix string, limit int) ([]any, error) {
 	if _, ok := s.collection(coll); !ok {
 		return nil, fmt.Errorf("collection %q is not declared", coll)
 	}
-	ctx, cancel := s.ctx()
+	ctx, cancel := context.WithTimeout(ctx, maxStoreTimeout)
 	defer cancel()
 	rows, err := s.st.ListPluginDocs(ctx, s.plugin, coll, prefix, limit)
 	if err != nil {

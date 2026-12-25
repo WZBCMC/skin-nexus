@@ -38,11 +38,13 @@ func newMemPlatformStore() *memPlatformStore {
 func (m *memPlatformStore) WithPluginActivation(ctx context.Context, fn func(context.Context) error) error {
 	m.mu.Lock()
 	kvs, docs, versions, opts := maps.Clone(m.kvs), maps.Clone(m.docs), maps.Clone(m.migrations), maps.Clone(m.opts)
+	metas := maps.Clone(m.metas)
 	m.mu.Unlock()
 	err := fn(ctx)
 	if err != nil {
 		m.mu.Lock()
 		m.kvs, m.docs, m.migrations, m.opts = kvs, docs, versions, opts
+		m.metas = metas
 		m.mu.Unlock()
 	}
 	return err

@@ -21,7 +21,7 @@ func (m *Mysql) InsertAudit(ctx context.Context, actorUID int64, action string, 
 	if action == "" {
 		return
 	}
-	_, _ = m.db.ExecContext(ctx,
+	_, _ = m.db.Statements(ctx).ExecContext(ctx,
 		`INSERT INTO audit_log (actor_uid, action, detail, created_at) VALUES (?,?,?,?)`,
 		auditActor(actorUID), action, auditPayload(detail), m.now().UTC())
 }

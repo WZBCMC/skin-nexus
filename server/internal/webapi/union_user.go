@@ -20,6 +20,7 @@ import (
 
 	"skin-nexus/server/internal/account"
 	"skin-nexus/server/internal/i18n"
+	"skin-nexus/server/internal/pagecache"
 	"skin-nexus/server/internal/store"
 	"skin-nexus/server/internal/union"
 )
@@ -27,60 +28,61 @@ import (
 // MountUnion registers /api/v1/union/* on the web mux when outbound is live.
 // names is the peer-name resolver (nil = never fill a name, the list shows
 // addresses exactly as before).
-func (b *Backend) MountUnion(out *union.Outbound, names *union.MemberNames) {
+func (b *Backend) MountUnion(out *union.Outbound, names *union.MemberNames, reads *pagecache.Reads) {
 	b.union = out
-	b.unionSrv = &unionServerCache{}
-	b.unionLevel = &unionLevelCache{}
+	b.unionSrv = &unionServerCache{reads: reads}
+	b.unionLevel = &unionLevelCache{reads: reads}
 	b.memberNames = names
 }
 
 // unionServerCache caches the hub server list for 60s (the list changes on
 // hub-side rotation, not per request; the UI shows it on every page open).
 type unionServerCache struct {
+	reads     *pagecache.Reads
 	refresh   singleflight.Group
 	mu        sync.Mutex
 	doc       *union.ServerList
 	fetchedAt time.Time
 }
 
-// Only misses wait for a shared fetch. A disconnected leader releases its
-// followers to retry under their own deadline, without caching its error.
-func unionRead[T any](ctx context.Context, g *singleflight.Group, cached func() (T, error, bool), load func() (T, error)) (T, error) {
+// Each caller can disconnect independently. The process owns the shared
+// callback through the last outbound log, including on cancellation.
+func unionRead[T any](ctx context.Context, reads *pagecache.Reads, g *singleflight.Group, cached func() (T, error, bool), load func(context.Context) (T, error)) (T, error) {
 	var zero T
-	for attempt := 0; ; attempt++ {
-		if err := ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	if value, err, ok := cached(); ok {
+		return value, err
+	}
+	wait := g.DoChan("load", func() (any, error) {
+		work, finish, err := reads.StartTimeout(ctx, unionLevelFetchTime)
+		if err != nil {
 			return zero, err
 		}
+		defer finish()
 		if value, err, ok := cached(); ok {
 			return value, err
 		}
-		wait := g.DoChan("load", func() (any, error) {
-			if value, err, ok := cached(); ok {
-				return value, err
-			}
-			return load()
-		})
-		select {
-		case <-ctx.Done():
-			return zero, ctx.Err()
-		case v := <-wait:
-			if v.Err != nil {
-				if attempt == 0 && v.Shared && errors.Is(v.Err, context.Canceled) && ctx.Err() == nil {
-					continue
-				}
-				return zero, v.Err
-			}
-			return v.Val.(T), nil
+		return load(work)
+	})
+	select {
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case v := <-wait:
+		if v.Err != nil {
+			return zero, v.Err
 		}
+		return v.Val.(T), nil
 	}
 }
 
 func (c *unionServerCache) get(ctx context.Context, out *union.Outbound) (*union.ServerList, error) {
-	return unionRead(ctx, &c.refresh, func() (*union.ServerList, error, bool) {
+	return unionRead(ctx, c.reads, &c.refresh, func() (*union.ServerList, error, bool) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		return c.doc, nil, c.doc != nil && time.Since(c.fetchedAt) < time.Minute
-	}, func() (*union.ServerList, error) {
+	}, func(ctx context.Context) (*union.ServerList, error) {
 		doc, err := out.ServerList(ctx)
 		if err == nil {
 			c.mu.Lock()
@@ -176,6 +178,7 @@ func (b *Backend) handleUnionServers(w http.ResponseWriter, r *http.Request) {
 // turning every page open into a fresh timeout while still picking up a real
 // change inside one session.
 type unionLevelCache struct {
+	reads   *pagecache.Reads
 	refresh singleflight.Group
 	mu      sync.Mutex
 	level   int
@@ -191,7 +194,7 @@ const (
 )
 
 func (c *unionLevelCache) get(ctx context.Context, out *union.Outbound) (int, error) {
-	return unionRead(ctx, &c.refresh, func() (int, error, bool) {
+	return unionRead(ctx, c.reads, &c.refresh, func() (int, error, bool) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		ttl := unionLevelTTL
@@ -199,10 +202,8 @@ func (c *unionLevelCache) get(ctx context.Context, out *union.Outbound) (int, er
 			ttl = unionLevelRetryTTL
 		}
 		return c.level, c.err, c.loaded && time.Since(c.at) < ttl
-	}, func() (int, error) {
-		fctx, cancel := context.WithTimeout(ctx, unionLevelFetchTime)
-		defer cancel()
-		level, err := out.SecurityLevelNow(fctx)
+	}, func(ctx context.Context) (int, error) {
+		level, err := out.SecurityLevelNow(ctx)
 		if ctx.Err() != nil {
 			return 0, ctx.Err()
 		}

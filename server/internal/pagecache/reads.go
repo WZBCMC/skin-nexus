@@ -27,8 +27,18 @@ func ReadsFor(store any) *Reads {
 // Start keeps request values, but uses the process lifetime and a separate
 // five-second deadline. Lightweight, non-SQL caches may omit the owner.
 func (r *Reads) Start(parent context.Context) (context.Context, context.CancelFunc, error) {
+	return r.StartTimeout(parent, 5*time.Second)
+}
+
+// StartTimeout admits detached work with a caller-specific I/O budget.
+func (r *Reads) StartTimeout(parent context.Context, budget time.Duration) (context.Context, context.CancelFunc, error) {
+	return r.StartDeadline(parent, time.Now().Add(budget))
+}
+
+// StartDeadline preserves an absolute deadline even if admission is delayed.
+func (r *Reads) StartDeadline(parent context.Context, deadline time.Time) (context.Context, context.CancelFunc, error) {
 	if r == nil {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
+		ctx, cancel := context.WithDeadline(context.WithoutCancel(parent), deadline)
 		return ctx, cancel, nil
 	}
 	r.mu.Lock()
@@ -39,7 +49,7 @@ func (r *Reads) Start(parent context.Context) (context.Context, context.CancelFu
 	if r.ctx == nil {
 		r.ctx, r.cancel = context.WithCancel(context.Background())
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
+	ctx, cancel := context.WithDeadline(context.WithoutCancel(parent), deadline)
 	stop := context.AfterFunc(r.ctx, cancel)
 	r.active.Add(1)
 	return ctx, sync.OnceFunc(func() { stop(); cancel(); r.active.Done() }), nil

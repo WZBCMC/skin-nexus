@@ -27,8 +27,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"skin-nexus/server/internal/accesslog"
 	"skin-nexus/server/internal/config"
 	"skin-nexus/server/internal/outbound"
+	"skin-nexus/server/internal/pagecache"
 	"skin-nexus/server/internal/store"
 	"skin-nexus/server/internal/union"
 	"skin-nexus/server/internal/ygg"
@@ -44,6 +46,7 @@ const unionDefaultAPIRoot = "https://skin.mualliance.ltd/api/union"
 // 「热切换」). A failed build leaves the zero value: Enabled()==false and
 // every route 404s.
 type unionStack struct {
+	reads  pagecache.Reads
 	on     atomic.Bool
 	out    *union.Outbound
 	signer *union.UnionSigner
@@ -57,6 +60,7 @@ func (u *unionStack) wait() {
 	if u == nil {
 		return
 	}
+	u.reads.Shutdown()
 	u.names.Stop()
 	if u.signer != nil {
 		u.signer.WaitRotation()
@@ -211,7 +215,7 @@ func derivePublicKeyPEM(privPEM string) string {
 // newUnionStack assembles the module from options-first config. It runs
 // unconditionally (hot toggle needs the objects alive) and never Fatals:
 // broken config degrades to an inert stack (Enabled()==false → 404s).
-func newUnionStack(ctx context.Context, st *store.Mysql, cfg *config.Config, version string, fallback ygg.Signer) *unionStack {
+func newUnionStack(ctx context.Context, st *store.Mysql, cfg *config.Config, version string, fallback ygg.Signer, access *accesslog.Logger) *unionStack {
 	u := &unionStack{}
 
 	// --- options-first config resolution (blessing option key names) ---
@@ -279,6 +283,7 @@ func newUnionStack(ctx context.Context, st *store.Mysql, cfg *config.Config, ver
 		slog.Warn("union: outbound build failed, module inert", "error", err)
 		return u
 	}
+	out.SetAccess(access) // before the first rotation can start
 	usigner := union.NewUnionSigner(ucfg, out, fallback, audit)
 	grant, err := union.NewGrantor(ucfg)
 	if err != nil {
@@ -310,7 +315,7 @@ func newUnionStack(ctx context.Context, st *store.Mysql, cfg *config.Config, ver
 			audit("member_key_rotated", nil)
 		},
 		OnRemapUUID: func(remap map[string]string) error {
-			ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+			ctx, cancel := context.WithTimeout(ctx, store.RemapTimeout)
 			defer cancel()
 
 			applied, skipped, err := st.RemapUUIDs(ctx, remap)

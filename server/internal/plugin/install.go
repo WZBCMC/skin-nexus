@@ -120,22 +120,25 @@ func (m *Manager) InstallBundle(ctx context.Context, zipPath string, opts Instal
 		if cur := m.statusOf(insp.Name); cur != nil {
 			kind, from = "upgrade", cur.Version
 		}
-		_ = txStore.CreateInstallTx(ctx, InstallTxRecord{
+		if err := txStore.CreateInstallTx(ctx, InstallTxRecord{
 			ID: txid, Plugin: insp.Name, Kind: kind, FromVersion: from, ToVersion: insp.Version,
 			Source: source, State: "verifying", ActorUID: ActorFromContext(ctx),
-		})
+		}); err != nil {
+			return nil, err
+		}
 		defer func() {
+			// The activation itself records success. Never overwrite its
+			// decision after a lost COMMIT reply or an interrupted cleanup.
+			if retErr == nil || errors.Is(retErr, errSwapUncertain) {
+				return
+			}
 			state := "failed"
 			if result != nil && result.State != "" {
 				state = result.State
 			}
-			msg := ""
-			if retErr != nil {
-				msg = retErr.Error()
-			}
 			commit, cancel := m.workContext(ctx, 5*time.Second)
 			defer cancel()
-			_ = txStore.UpdateInstallTx(commit, txid, state, msg)
+			_ = txStore.UpdateInstallTx(commit, txid, state, retErr.Error())
 		}()
 	}
 	tx := txID()
@@ -192,7 +195,8 @@ func (m *Manager) InstallBundle(ctx context.Context, zipPath string, opts Instal
 		return nil, err
 	}
 	incoming := bundleOrigin{Name: info.Name, Version: info.Version, Source: source, Trust: insp.Status, Signer: insp.KeyID, Checksum: insp.ZipSHA, TreeSHA: tree}
-	if err := m.swap(ctx, root, incoming, wasEnabled, false); err != nil {
+	j := swapIntent{Incoming: incoming, ID: txid, Tracked: m.installTxStore() != nil}
+	if err := m.swap(ctx, root, j, wasEnabled, nil); err != nil {
 		return nil, err
 	}
 	st := m.statusOf(info.Name)
@@ -232,7 +236,9 @@ func (m *Manager) currentOrigin(ctx context.Context, name string) (bundleOrigin,
 	dir := filepath.Join(m.pluginDir(), name)
 	tree, err := treeSHA(dir)
 	if err != nil {
-		return bundleOrigin{}, err
+		// Only a verified replacement may move an unreadable tree aside.
+		// Keep SQL errors separate so they can never authorize a repair.
+		return bundleOrigin{}, errors.Join(ErrDigestMismatch, err)
 	}
 	// A repair may replace an unreadable receipt or modified files. Pin
 	// their bytes for crash recovery without granting permission to run
@@ -279,8 +285,8 @@ func (m *Manager) Rollback(ctx context.Context, name string) error {
 	if _, err := os.Stat(backup); err != nil {
 		return ErrNoRollback
 	}
-	var origin bundleOrigin
-	if err := readRecord(backup+".json", &origin); os.IsNotExist(err) {
+	var receipt rollbackReceipt
+	if err := readRecord(backup+".json", &receipt); os.IsNotExist(err) {
 		// Only unmanaged development directories support untracked backups.
 		current, err := m.currentOrigin(ctx, name)
 		if err != nil || current.Blocked || current.Checksum != "" {
@@ -294,14 +300,27 @@ func (m *Manager) Rollback(ctx context.Context, name string) error {
 		if err != nil {
 			return err
 		}
-		origin = bundleOrigin{Name: name, Version: info.Version, Source: "manual", TreeSHA: tree}
+		receipt.bundleOrigin = bundleOrigin{Name: name, Version: info.Version, Source: "manual", TreeSHA: tree}
 	} else if err != nil {
 		return err
 	}
+	origin := receipt.bundleOrigin
 	if err := origin.verify(name, origin.Version, backup); err != nil {
 		return err
 	}
-	if err := m.swap(ctx, backup, origin, m.enabledBeforeSwap(ctx, name), true); err != nil {
+	j := swapIntent{ID: txID(), Incoming: origin, Rollback: true}
+	if st := m.installTxStore(); st != nil {
+		if err := st.CreateInstallTx(ctx, InstallTxRecord{ID: j.ID, Kind: "rollback", Plugin: name, ToVersion: origin.Version, Source: origin.Source, State: "verifying", ActorUID: ActorFromContext(ctx)}); err != nil {
+			return err
+		}
+		j.Tracked = true
+	}
+	if err := m.swap(ctx, backup, j, m.enabledBeforeSwap(ctx, name), receipt.Public); err != nil {
+		if j.Tracked && !errors.Is(err, errSwapUncertain) {
+			work, cancel := m.workContext(ctx, 5*time.Second)
+			defer cancel()
+			_ = m.installTxStore().UpdateInstallTx(work, j.ID, "failed", err.Error())
+		}
 		return err
 	}
 	m.audit(ctx, "plugin_rollback", map[string]any{"plugin": name})
@@ -315,8 +334,16 @@ func (m *Manager) Uninstall(ctx context.Context, name string, purge bool) error 
 		return err
 	}
 	defer finish()
+	if err := m.checkPending(ctx, name); err != nil {
+		return err
+	}
 	if err := m.disable(ctx, name); err != nil {
 		return err
+	}
+	if m.cfg.Jobs != nil {
+		if err := m.cfg.Jobs.ReconcileHandlers(ctx, name, nil); err != nil {
+			return err
+		}
 	}
 	target := filepath.Join(m.pluginDir(), name)
 	trash := filepath.Join(m.stateDir(), "quarantine", "trash", txID())

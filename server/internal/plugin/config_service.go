@@ -22,7 +22,63 @@ type ConfigView struct {
 	Secrets map[string]bool `json:"secrets,omitempty"`
 }
 
-func (m *Manager) loadConfig(ctx context.Context, name string, info Info) (*ConfigSchema, *configState, error) {
+func decodePublicConfig(data []byte) (map[string]any, error) {
+	raw := map[string]any{}
+	if len(data) == 0 {
+		return raw, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&raw); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	if raw == nil || dec.Decode(new(any)) != io.EOF {
+		return nil, errors.New("config: expected one JSON object")
+	}
+	return raw, nil
+}
+
+// Preserve the full public values for rollback. Carry only keys still
+// declared by the incoming schema into its validation.
+func (m *Manager) upgradeConfig(ctx context.Context, info Info) (backup, incoming []byte, err error) {
+	m.mu.RLock()
+	cur := m.instances[info.Name]
+	m.mu.RUnlock()
+	if cur == nil || cur.configSchema == nil {
+		return nil, nil, nil
+	}
+	values := cur.publicValues()
+	// A failed startup may leave only defaults in memory. Use the
+	// durable public values, including any later admin correction.
+	if st := m.platformStore(); cur.loadFailed && st != nil {
+		raw, _, err := st.GetPluginConfig(ctx, info.Name)
+		if err != nil {
+			return nil, nil, err
+		}
+		values, err = decodePublicConfig(raw)
+		if err != nil {
+			return nil, nil, err
+		}
+		stripSecrets(values, cur.configSchema.Fields)
+	}
+	backup, err = json.Marshal(values)
+	if err != nil || info.Config == nil {
+		return backup, nil, err
+	}
+	schema, err := parseConfigSchema(info.Config.Schema)
+	if err != nil {
+		return nil, nil, err
+	}
+	for key := range values {
+		if schema.ByName[key] == nil {
+			delete(values, key)
+		}
+	}
+	incoming, err = json.Marshal(values)
+	return backup, incoming, err
+}
+
+func (m *Manager) loadConfig(ctx context.Context, name string, info Info, snapshot []byte) (*ConfigSchema, *configState, error) {
 	if info.Config == nil {
 		return nil, newConfigState(nil), nil
 	}
@@ -32,19 +88,19 @@ func (m *Manager) loadConfig(ctx context.Context, name string, info Info) (*Conf
 	}
 	raw := map[string]any{}
 	if st := m.platformStore(); st != nil {
-		if data, ok, err := st.GetPluginConfig(ctx, name); err != nil {
-			return schema, newConfigState(nil), err
-		} else if ok && len(data) > 0 {
-			dec := json.NewDecoder(bytes.NewReader(data))
-			dec.UseNumber()
-			if err := dec.Decode(&raw); err != nil {
-				return schema, newConfigState(nil), fmt.Errorf("config: %w", err)
-			}
-			if raw == nil || dec.Decode(new(any)) != io.EOF {
-				return schema, newConfigState(nil), errors.New("config: expected one JSON object")
+		data := snapshot
+		if data == nil {
+			data, _, err = st.GetPluginConfig(ctx, name)
+			if err != nil {
+				return schema, newConfigState(nil), err
 			}
 		}
+		raw, err = decodePublicConfig(data)
+		if err != nil {
+			return schema, newConfigState(nil), err
+		}
 		for key := range schema.SecretFields() {
+			delete(raw, key)
 			ct, nonce, _, ok, err := st.GetPluginSecret(ctx, name, key)
 			if err != nil {
 				return schema, newConfigState(nil), err

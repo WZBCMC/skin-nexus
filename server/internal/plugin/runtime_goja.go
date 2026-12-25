@@ -20,6 +20,7 @@ import (
 
 // errTimeout is pushed into the VM when a hook exceeds its budget.
 var errTimeout = errors.New("plugin: hook timeout")
+var errRuntimeClosed = errors.New("plugin: runtime closed")
 
 // typed hook function shapes (match the frozen contract callbacks).
 type (
@@ -92,22 +93,22 @@ type runtime struct {
 	loadErr error
 	sealed  bool
 
-	defaults    timeouts
-	logSink     func(string)
-	config      *configState
-	store       *storeService
-	netClient   *outbound.Scoped
-	jobStore    *jobs.Store
-	jobHandlers map[string]jobReg
-	jobID       string
-	jobUser     *SessionIdentity
-	hostInfo    func() HostInfo
-	account     func() AccountService
-	routeUser   *SessionIdentity
-	routeCtx    context.Context
-	routeIP     string
-	installFn   goja.Callable
-	upgradeFn   goja.Callable
+	defaults     timeouts
+	logSink      func(string)
+	config       *configState
+	store        *storeService
+	netClient    *outbound.Scoped
+	jobStore     *jobs.Store
+	jobHandlers  map[string]jobReg
+	jobID        string
+	jobUser      *SessionIdentity
+	hostInfo     func() HostInfo
+	account      func() AccountService
+	routeUser    *SessionIdentity
+	executionCtx context.Context
+	routeIP      string
+	installFn    goja.Callable
+	upgradeFn    goja.Callable
 }
 
 type timeouts struct {
@@ -149,9 +150,9 @@ func newRuntime(ctx context.Context, info Info, t timeouts, logSink func(string)
 		rt.vm.Interrupt(errTimeout)
 		close(interrupted)
 	})
-	rt.routeCtx = loadCtx
+	rt.executionCtx = loadCtx
 	_, err = safeVMCall(func() (goja.Value, error) { return rt.vm.RunString(string(src)) })
-	rt.routeCtx = nil
+	rt.executionCtx = nil
 	rt.sealed = true
 	// A fired callback must finish before the VM can be published or closed.
 	if !stop() {
@@ -276,11 +277,7 @@ func (rt *runtime) jsNetGet(call goja.FunctionCall) goja.Value {
 	if rt.netClient == nil {
 		rt.throw(errors.New("net.unavailable: outbound surface is not configured"))
 	}
-	ctx := rt.routeCtx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	res, err := rt.netClient.Fetch(ctx, call.Argument(0).String())
+	res, err := rt.netClient.Fetch(rt.executionCtx, call.Argument(0).String())
 	if err != nil {
 		var pe *outbound.PolicyError
 		if errors.As(err, &pe) {
@@ -466,30 +463,30 @@ func (rt *runtime) withContextTimeout(ctx context.Context, d time.Duration, run 
 		return nil, err
 	}
 	if rt.vm == nil {
-		return nil, errors.New("plugin: runtime closed")
+		return nil, errRuntimeClosed
 	}
 	rt.calls++
 	vm := rt.vm
-	var guard sync.Mutex
-	done := false
-	interrupt := func() {
-		guard.Lock()
-		defer guard.Unlock()
-		if !done {
-			vm.Interrupt(errTimeout)
-		}
-	}
-	stop := context.AfterFunc(ctx, interrupt)
-	timer := time.AfterFunc(d, interrupt)
+	// All native bridges, including JS getters invoked during conversion,
+	// use the same deadline and transaction values as the interrupt.
+	exec, cancel := context.WithTimeout(ctx, d)
+	rt.executionCtx = exec
+	defer func() { rt.executionCtx = nil; cancel() }()
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(exec, func() {
+		vm.Interrupt(errTimeout)
+		close(interrupted)
+	})
 	defer func() {
-		guard.Lock()
-		done = true
-		guard.Unlock()
-		stop()
-		timer.Stop()
+		if !stop() {
+			<-interrupted
+		}
 		vm.ClearInterrupt()
 	}()
 	v, err := safeVMCall(run)
+	if exec.Err() != nil {
+		err = errTimeout
+	}
 	if err != nil {
 		rt.errors++
 		if errors.Is(err, errTimeout) {
@@ -766,11 +763,9 @@ func (rt *runtime) callRoute(ctx context.Context, e routeEntry, req map[string]i
 	var exported any
 	_, err := rt.withContextTimeout(ctx, e.timeout, func() (goja.Value, error) {
 		rt.routeUser = id
-		rt.routeCtx = ctx
 		rt.routeIP = ip
 		defer func() {
 			rt.routeUser = nil
-			rt.routeCtx = nil
 			rt.routeIP = ""
 		}()
 		val, err := e.fn(goja.Undefined(), rt.vm.ToValue(req))

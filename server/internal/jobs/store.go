@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"skin-nexus/server/internal/dbx"
+	"skin-nexus/server/internal/dialect"
 	"skin-nexus/server/internal/metrics"
 )
 
@@ -349,6 +350,40 @@ func (s *Store) PausePlugin(ctx context.Context, plugin string) error {
 	now := time.Now().UTC()
 	_, err := s.db.Statements(ctx).ExecContext(ctx,
 		`UPDATE host_jobs SET state='paused', updated_at=? WHERE plugin=? AND state='queued'`, now, plugin)
+	return err
+}
+
+const HandlerUnavailable = "plugin handler unavailable. Restore a compatible version to resume."
+
+// ParkClaim releases an unavailable handler's lease without reopening the
+// claim window or spending an attempt. Cancellation still wins the race.
+func (s *Store) ParkClaim(ctx context.Context, id, worker string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE host_jobs SET state='paused', last_error=?, lease_owner='', lease_until=NULL,
+		updated_at=? WHERE id=? AND state='running' AND lease_owner=?`, HandlerUnavailable, time.Now().UTC(), id, worker)
+	return err
+}
+
+// ReconcileHandlers uses the actual installed job VM's registrations.
+// During activation this participates in the same transaction as metadata.
+func (s *Store) ReconcileHandlers(ctx context.Context, plugin string, handlers []string) error {
+	now := time.Now().UTC()
+	stmt := s.db.Statements(ctx)
+	where := " WHERE plugin=? AND state IN ('queued','paused')"
+	args := []any{HandlerUnavailable, now, plugin}
+	if len(handlers) > 0 {
+		where += " AND handler NOT IN " + dialect.Placeholders(len(handlers))
+		for _, name := range handlers {
+			args = append(args, name)
+		}
+	}
+	if _, err := stmt.ExecContext(ctx, `UPDATE host_jobs SET state='paused', last_error=?, updated_at=?`+where, args...); err != nil || len(handlers) == 0 {
+		return err
+	}
+	resume := []any{now.Truncate(time.Millisecond), now, HandlerUnavailable, plugin}
+	resume = append(resume, args[3:]...)
+	_, err := stmt.ExecContext(ctx, `UPDATE host_jobs SET state='queued', run_after=?, updated_at=?,
+		last_error=CASE WHEN last_error=? THEN NULL ELSE last_error END
+		WHERE plugin=? AND state='paused' AND handler IN `+dialect.Placeholders(len(handlers)), resume...)
 	return err
 }
 

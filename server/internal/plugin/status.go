@@ -104,6 +104,10 @@ func (inst *instance) status() Status {
 	if st.Health == "" {
 		st.Health = healthForState(inst.state)
 	}
+	if inst.cleanupPending {
+		st.Health = "degraded"
+		st.LastError = "Plugin committed. Installation receipt cleanup pending."
+	}
 	return st
 }
 

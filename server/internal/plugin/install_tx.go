@@ -10,6 +10,7 @@ type InstallTxRecord struct {
 type InstallTxStore interface {
 	CreateInstallTx(ctx context.Context, tx InstallTxRecord) error
 	UpdateInstallTx(ctx context.Context, id, state, errText string) error
+	InstallTxState(ctx context.Context, id string) (string, error)
 }
 
 func (m *Manager) installTxStore() InstallTxStore {

@@ -183,7 +183,7 @@ func (s *Service) RenamePlayer(ctx context.Context, uid, pid int64, name string,
 	}); ge != nil {
 		return PlayerView{}, false, ge
 	}
-	if err := s.Store.AdminRenamePlayer(ctx, pid, name); err != nil {
+	if err := s.Store.RenameOwnedPlayer(ctx, pid, uid, name); err != nil {
 		if errors.Is(err, store.ErrDuplicate) {
 			return PlayerView{}, false, errf(CodeNameTaken, "player name already taken", err)
 		}

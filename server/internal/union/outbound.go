@@ -57,7 +57,9 @@ func (o *Outbound) logOut(ctx context.Context, method, path string, status int, 
 	case err != nil:
 		outcome = accesslog.OutcomeFail
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	// A timed-out hub request still needs its outcome recorded. Log joins
+	// this bounded write to the process lifetime before calling the sink.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 	path, _, _ = strings.Cut(path, "?")
 	o.access.Log(ctx, accesslog.Entry{

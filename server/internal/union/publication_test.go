@@ -1,31 +1,89 @@
 package union
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"skin-nexus/server/internal/dialect"
+	"skin-nexus/server/internal/migrate"
+	"skin-nexus/server/internal/store"
 )
 
 func TestInboundLargeSignedRemap(t *testing.T) {
-	batch := make(map[string]string, 16000)
-	for i := range 16000 {
-		batch[fmt.Sprintf("%032x", i)] = fmt.Sprintf("%032x", i+16000)
+	db, err := store.Open("sqlite", ":memory:", nil)
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer db.Close()
+	if err := migrate.ApplySQLDirTracked(db.DB(), filepath.Join("..", "..", "migrations"), dialect.SQLite); err != nil {
+		t.Fatal(err)
+	}
+	batch := make(map[string]string, 16000)
+	id := func(i int) string { return fmt.Sprintf("%032x", i) }
+	for base := 0; base < 16000; base += 200 {
+		var args []any
+		for i := base; i < base+200; i++ {
+			batch[id(i)] = id(i + 16000)
+			args = append(args, fmt.Sprint(i), id(i), i+1)
+		}
+		if _, err := db.DB().ExecContext(t.Context(), "INSERT INTO uuid_map (name,uuid,player_id) VALUES "+strings.TrimSuffix(strings.Repeat("(?,?,?),", 200), ","), args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	batch[id(0)] = id(1)         // still occupied
+	batch[id(2)] = id(1)         // released by the preceding move
+	batch[id(15999)] = id(16001) // already claimed across chunk boundaries
 	body, err := json.Marshal(map[string]any{"remapped_uuid": batch})
 	if err != nil || len(body) <= 1<<20 {
 		t.Fatal(len(body), err)
 	}
-	var applied map[string]string
-	f := newInboundFixture(t, func(_ *Config, h *Hooks) { h.OnRemapUUID = func(m map[string]string) error { applied = m; return nil } }, nil)
+	var applied, skipped int
+	f := newInboundFixture(t, func(_ *Config, h *Hooks) {
+		h.OnRemapUUID = func(m map[string]string) error {
+			ctx, cancel := context.WithTimeout(t.Context(), store.RemapTimeout)
+			defer cancel()
+			start := time.Now()
+			applied, skipped, err = db.RemapUUIDs(ctx, m)
+			t.Logf("SQL batch elapsed %s, applied %d, skipped %d", time.Since(start), applied, skipped)
+			return err
+		}
+	}, nil)
 	rec := f.call(t, http.MethodPost, "/api/union/member/remapuuid", string(body))
-	if rec.Code != 200 || rec.Body.Len() != 0 || !maps.Equal(batch, applied) {
-		t.Fatalf("batch %d bytes, %d applied, HTTP %d", len(body), len(applied), rec.Code)
+	if rec.Code != 200 || rec.Body.Len() != 0 || applied != 15998 || skipped != 2 {
+		t.Fatalf("batch %d bytes, %d applied, %d skipped, HTTP %d: %v", len(body), applied, skipped, rec.Code, err)
+	}
+	rows, err := db.DB().QueryContext(t.Context(), "SELECT player_id,uuid FROM uuid_map")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var pid int
+		var got string
+		if err := rows.Scan(&pid, &got); err != nil {
+			t.Fatal(err)
+		}
+		want := batch[id(pid-1)]
+		if pid == 1 || pid == 16000 {
+			want = id(pid - 1)
+		}
+		if got != want {
+			t.Fatalf("player %d got %s want %s", pid, got, want)
+		}
+		n++
+	}
+	if n != len(batch) || rows.Err() != nil {
+		t.Fatal(n, rows.Err())
 	}
 }
 

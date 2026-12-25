@@ -4,6 +4,9 @@ package store
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -121,5 +124,108 @@ func TestIntegrationPlayerBeforeCloset(t *testing.T) {
 	}
 	if _, err := s.AddClosetEntry(ctx, uid, tid, ""); err != ErrNotFound {
 		t.Fatal("recreated deleted closet", err)
+	}
+}
+
+// Hold B as a rename would, and let deletion reach B through A. Deleting A
+// early makes the unique index check wait on deletion, forming a cycle.
+func TestIntegrationDeleteUserVsRename(t *testing.T) {
+	s := openTestStore(t)
+	if s.Engine() == dialect.SQLite {
+		t.Skip("requires independent row locks")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	uid := seedUser(t, s)
+	if _, _, err := s.CreatePlayer(ctx, uid, "LockFirst"); err != nil {
+		t.Fatal(err)
+	}
+	b, _, err := s.CreatePlayer(ctx, uid, "LockSecond")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rename, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rename.Rollback()
+	if err := lockPlayer(ctx, rename, b); err != nil {
+		t.Fatal(err)
+	}
+	erase, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer erase.Rollback()
+	if err := lockUser(ctx, erase, uid); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		if err := deleteUserTx(ctx, erase, uid); err != nil {
+			done <- err
+			return
+		}
+		done <- erase.Commit()
+	}()
+	competing := make(chan error, 1)
+	go func() { competing <- s.RenameOwnedPlayer(ctx, b, uid, "LockFirst") }()
+	select {
+	case err := <-done:
+		t.Fatal("deleted locked player", err)
+	case err := <-competing:
+		t.Fatal("rename bypassed owner lock", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if _, err := rename.ExecContext(ctx, "UPDATE players SET name=? WHERE id=?", "LockFirst", b); !isDupKey(err) {
+		t.Fatalf("first name must still be occupied: %v", err)
+	}
+	if err := rename.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-competing; !errors.Is(err, ErrNotFound) {
+		t.Fatal("rename after deletion", err)
+	}
+}
+
+func TestIntegrationLargeRemap(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+	id := func(i int) string { return fmt.Sprintf("%032x", i) }
+	batch := make(map[string]string, 16000)
+	for base := 0; base < 16000; base += 200 {
+		var args []any
+		for i := base; i < base+200; i++ {
+			var player any = i + 1
+			if i == 0 {
+				player = nil
+			}
+			args = append(args, fmt.Sprint(i), id(i), player)
+			batch[id(i)] = id(i + 16000)
+		}
+		if _, err := s.db.ExecContext(ctx, "INSERT INTO uuid_map (name,uuid,player_id) VALUES "+strings.TrimSuffix(strings.Repeat("(?,?,?),", 200), ","), args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	batch[id(1)] = id(0)         // occupied by an orphan
+	batch[id(2)] = id(3)         // not yet released
+	batch[id(5)] = id(3)         // now available
+	batch[id(15000)] = id(16004) // duplicate destination
+	ctx, cancel := context.WithTimeout(ctx, RemapTimeout)
+	defer cancel()
+	start := time.Now()
+	applied, skipped, err := s.RemapUUIDs(ctx, batch)
+	t.Logf("SQL batch elapsed %s, applied %d, skipped %d", time.Since(start), applied, skipped)
+	if err != nil || applied != 15996 || skipped != 4 {
+		t.Fatal(applied, skipped, err)
+	}
+	for i, want := range map[int]int{0: 0, 1: 1, 2: 2, 3: 16003, 4: 16004, 5: 3, 15000: 15000, 15999: 31999} {
+		var got string
+		if err := s.db.QueryRowContext(ctx, "SELECT uuid FROM uuid_map WHERE name=?", fmt.Sprint(i)).Scan(&got); err != nil || got != id(want) {
+			t.Fatal(i, got, err)
+		}
 	}
 }

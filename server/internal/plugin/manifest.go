@@ -109,6 +109,15 @@ var knownPermissions = map[string]bool{
 // directory basename and must equal the declared name.
 func loadManifest(dir, dirName string) (Info, error) {
 	path := filepath.Join(dir, "plugin.json")
+	// A damaged tree can contain a pipe or a link here. Never wait on it
+	// during discovery or follow it outside the directory under inspection.
+	entry, err := os.Lstat(path)
+	if err != nil {
+		return Info{}, fmt.Errorf("plugin.json: %w", err)
+	}
+	if !entry.Mode().IsRegular() {
+		return Info{}, errors.New("plugin.json must be a regular file")
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return Info{}, fmt.Errorf("plugin.json: %w", err)
@@ -118,6 +127,9 @@ func loadManifest(dir, dirName string) (Info, error) {
 	st, err := f.Stat()
 	if err != nil {
 		return Info{}, fmt.Errorf("plugin.json: %w", err)
+	}
+	if !os.SameFile(entry, st) {
+		return Info{}, errors.New("plugin.json changed during inspection")
 	}
 	if st.Size() > maxManifestBytes {
 		return Info{}, fmt.Errorf("plugin.json exceeds %d bytes", maxManifestBytes)

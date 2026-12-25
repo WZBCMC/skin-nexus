@@ -56,6 +56,9 @@ func deleteUserTx(ctx context.Context, tx *dbx.Tx, uid int64) error {
 	if err := lockUser(ctx, tx, uid); err != nil {
 		return err
 	}
+	// A rename of a later player can need the first player's unique name.
+	// Finish locking the entire set before removing any index entries.
+	var locked []int64
 	if err := visitReferences(ctx, tx, "SELECT id FROM players WHERE uid=?", func(pid int64) error {
 		var one int
 		err := tx.QueryRowContext(ctx, "SELECT 1 FROM players WHERE id=? AND uid=?"+tx.Engine().LockSQL(), pid, uid).Scan(&one)
@@ -65,13 +68,18 @@ func deleteUserTx(ctx context.Context, tx *dbx.Tx, uid int64) error {
 		if err != nil {
 			return err
 		}
+		locked = append(locked, pid)
+		return nil
+	}, uid); err != nil {
+		return err
+	}
+	for _, pid := range locked {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM uuid_map WHERE player_id=?", pid); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, "DELETE FROM players WHERE id=?", pid)
-		return err
-	}, uid); err != nil {
-		return err
+		if _, err := tx.ExecContext(ctx, "DELETE FROM players WHERE id=?", pid); err != nil {
+			return err
+		}
 	}
 	if err := clearClosetRefs(ctx, tx, "user_uid", uid); err != nil {
 		return err

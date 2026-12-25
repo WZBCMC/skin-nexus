@@ -87,18 +87,37 @@ func (m *Mysql) AdminPlayers(ctx context.Context, q string, uidFilter int64, pag
 // (its PK) follows, keeping the identity stable across renames. A name
 // collision on either table → ErrDuplicate (rolled back as one tx).
 func (m *Mysql) AdminRenamePlayer(ctx context.Context, pid int64, newName string) error {
-	var one int
-	if err := m.db.QueryRowContext(ctx, `SELECT id FROM players WHERE id = ?`, pid).Scan(&one); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
-		}
-		return err
+	return m.renamePlayer(ctx, pid, 0, newName)
+}
+
+// RenameOwnedPlayer serializes with account deletion and rechecks the owner
+// seen by the caller before guards or validation ran.
+func (m *Mysql) RenameOwnedPlayer(ctx context.Context, pid, uid int64, newName string) error {
+	if uid <= 0 {
+		return ErrNotFound
 	}
+	return m.renamePlayer(ctx, pid, uid, newName)
+}
+
+func (m *Mysql) renamePlayer(ctx context.Context, pid, owner int64, newName string) error {
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if owner != 0 {
+		if err := lockUser(ctx, tx, owner); err != nil {
+			return err
+		}
+	}
+	var uid int64
+	err = tx.QueryRowContext(ctx, "SELECT uid FROM players WHERE id=?"+tx.Engine().LockSQL(), pid).Scan(&uid)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && owner != 0 && uid != owner {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
 	// players.updated_at must be written here: only MySQL refreshes it via
 	// ON UPDATE CURRENT_TIMESTAMP, so without an explicit column the panel's
 	// updatedAt goes stale on PG/SQLite (store portability, W0 scan A1).

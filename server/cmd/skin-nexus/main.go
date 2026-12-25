@@ -313,6 +313,7 @@ func main() {
 	slog.Info("theme market", "market", cfg.ThemeMarketURL, "trustKeys", len(themeTrustKeys), "themesDir", cfg.ThemesDir)
 
 	accessLog := accesslog.New(st.InsertAccessLog)
+	defer accessLog.Shutdown()
 	// Diagnostic mode (2026-11-05 拍板): the same switch the panel API writes.
 	// While `access_detail_until` is in the future, each logged request also
 	// gets an access_log_details row (headers/body excerpt/credential, see
@@ -392,7 +393,7 @@ func main() {
 	// local key live (zero-surface semantics preserved).
 	unionCtx, unionCancel := context.WithCancel(context.Background())
 	defer unionCancel()
-	ustack := newUnionStack(unionCtx, st, cfg, version, signer)
+	ustack := newUnionStack(unionCtx, st, cfg, version, signer, accessLog)
 	// Optional server access is always assembled for the panel hot toggle. The
 	// store reference is inert until the gate opens and a session is presented.
 	sastack := newServerAccessStack(st, st, cfg)
@@ -500,9 +501,6 @@ func main() {
 	// 旁路：nil 安全、写失败吞掉，任何情况下不改变协议响应。保留 90 天，
 	// 每 6h 清一次。
 	yggAPI.SetAccess(accessLog)
-	if unionOut != nil {
-		unionOut.SetAccess(accessLog)
-	}
 	maintenanceCtx, stopMaintenance := context.WithCancel(context.Background())
 	var maintenance sync.WaitGroup
 	maintenance.Go(func() {
@@ -702,7 +700,7 @@ func main() {
 	yggSvc.Limiter = rateLimiter
 	backend.Limiter = rateLimiter
 	if unionOut != nil {
-		backend.MountUnion(unionOut, ustack.names) // registers /api/v1/union/* (zero surface when disabled)
+		backend.MountUnion(unionOut, ustack.names, &ustack.reads)
 	}
 	pub := publicapi.New(st, ts)
 	pub.TextureURL = pluginHost.TextureURL
@@ -1180,6 +1178,7 @@ func main() {
 		shutdown.Go(func() { _ = pluginHost.Shutdown(grace) })
 		maintenance.Wait()
 		shutdown.Wait()
+		accessLog.Shutdown()
 	}); err != nil {
 		slog.Warn("forced HTTP close", "error", err)
 	}

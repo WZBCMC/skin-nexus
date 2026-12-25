@@ -81,8 +81,11 @@ func (b *Backend) handleAdminPlayerRename(w http.ResponseWriter, r *http.Request
 		writeErrCode(w, http.StatusInternalServerError, "db error", i18n.MsgInternal)
 		return
 	}
-	if err := b.Store.AdminRenamePlayer(r.Context(), pid, req.Name); errors.Is(err, store.ErrDuplicate) {
+	if err := b.Store.RenameOwnedPlayer(r.Context(), pid, before.UID, req.Name); errors.Is(err, store.ErrDuplicate) {
 		writeErrCode(w, http.StatusConflict, "player name already taken", account.CodeNameTaken)
+		return
+	} else if errors.Is(err, store.ErrNotFound) {
+		writeErrCode(w, http.StatusNotFound, "player not found", account.CodeNotFound)
 		return
 	} else if err != nil {
 		writeErrCode(w, http.StatusInternalServerError, "rename failed", i18n.MsgInternal)
@@ -91,6 +94,10 @@ func (b *Backend) handleAdminPlayerRename(w http.ResponseWriter, r *http.Request
 	// UUID zero-drift is an iron rule — verify, don't trust (a regression
 	// here silently breaks every migrated account's identity).
 	after, err := b.Store.PlayerByID(r.Context(), pid)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErrCode(w, http.StatusNotFound, "player not found", account.CodeNotFound)
+		return
+	}
 	if err != nil || after.UUID != before.UUID {
 		writeErrCode(w, http.StatusInternalServerError, "UUID drift guard: the rename failed the zero-drift check", i18n.MsgPlayerUUIDDrift)
 		return
