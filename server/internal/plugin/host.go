@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -118,7 +119,7 @@ type instance struct {
 	cleanupPending bool          // SQL committed, filesystem receipt still pending
 	jobSem         chan struct{} // one job step at a time per plugin
 
-	denyWhileStopped map[string]bool // preserve fail-closed guards across managed replacement
+	guardPolicies map[string]bool // immutable after publication, cleared on explicit disable
 }
 
 // Manager scans a plugin directory, owns per-plugin runtimes and dispatches
@@ -264,63 +265,87 @@ func (m *Manager) Load(dir string) error {
 	m.cfg.Dir = dir
 	m.mu.Unlock()
 	if err := m.cleanupStaging(""); err != nil {
-		return fmt.Errorf("clean plugin staging: %w", err)
+		slog.Warn("plugin: staging cleanup failed", "error", err)
 	}
-	blocked, err := m.recoverSwaps(m.ctx)
-	if err != nil {
-		return err
-	}
+	blocked, syncErr := m.recoverSwaps(m.ctx)
 	if m.cfg.Jobs != nil {
 		if err := m.cfg.Jobs.RecoverExpiredLeases(m.ctx, time.Now()); err != nil {
-			return err
+			// The worker repeats this sweep. Discovery must still run.
+			slog.Warn("plugin: recover jobs", "error", err)
 		}
+	}
+	// Discover enabled names independently of the filesystem. Visit them
+	// first so stray directories cannot consume their registry slots.
+	var names []string
+	if st := m.platformStore(); st != nil {
+		enabled, err := st.ListEnabledPlugins(m.ctx)
+		if err != nil {
+			syncErr = errors.Join(syncErr, fmt.Errorf("list enabled plugins: %w", err))
+		}
+		for _, name := range enabled {
+			if nameRe.MatchString(name) {
+				names = append(names, name)
+			}
+		}
+		sort.Strings(names)
 	}
 	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
+	if err != nil && !os.IsNotExist(err) {
+		syncErr = errors.Join(syncErr, err)
 	}
-	var syncErr error
-	count := 0
 	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || blocked[e.Name()] {
+		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			names = append(names, e.Name())
+		}
+	}
+	names = append(names, slices.Sorted(maps.Keys(blocked))...)
+	seen := make(map[string]bool)
+	for _, name := range names {
+		if seen[name] {
 			continue
 		}
-		if count >= maxPlugins {
-			slog.Info("plugin: ignoring plugin (max plugins reached)", "name", e.Name(), "max", maxPlugins)
+		if len(seen) >= maxPlugins {
+			slog.Info("plugin: ignoring plugin (max plugins reached)", "name", name, "max", maxPlugins)
 			continue
 		}
-		count++
-		finish, err := m.beginChange(m.ctx, e.Name())
+		seen[name] = true
+		finish, err := m.beginChange(m.ctx, name)
 		if err != nil {
 			return err
 		}
 		func() {
 			defer finish()
-			release, err := m.reserveInstance(e.Name())
+			release, err := m.reserveInstance(name)
 			if err != nil {
 				syncErr = errors.Join(syncErr, err)
 				return
 			}
 			defer release()
+			if recoveryErr := blocked[name]; recoveryErr != nil {
+				m.replaceInstance(name, failedInstance(name, recoveryErr))
+				return
+			}
 			// A broken plugin is reported in List and does not stop discovery.
-			inst, loadErr := m.loadOne(m.ctx, e.Name(), nil, nil)
+			inst, loadErr := m.loadOne(m.ctx, name, nil, nil)
 			if loadErr == nil {
-				loadErr = m.activate(m.ctx, inst, activation{start: m.enabledOption(m.ctx, e.Name()), audit: true})
+				enabled, err := m.readEnabledOption(m.ctx, name)
+				if err != nil {
+					loadErr = fmt.Errorf("read plugin enablement: %w", err)
+				} else {
+					loadErr = m.activate(m.ctx, inst, activation{start: enabled, audit: true})
+				}
 			}
 			if loadErr != nil {
 				inst.enabled, inst.loadFailed = false, true
 				inst.state, inst.health, inst.lastErr = "error", "error", loadErr.Error()
-				m.audit(m.ctx, "plugin_load_failed", map[string]any{"plugin": e.Name(), "version": inst.info.Version, "error": loadErr.Error()})
+				m.audit(m.ctx, "plugin_load_failed", map[string]any{"plugin": name, "version": inst.info.Version, "error": loadErr.Error()})
 				if errors.Is(loadErr, errSwapUncertain) {
 					syncErr = errors.Join(syncErr, loadErr)
 				} else if err := m.syncInstance(m.ctx, inst); err != nil {
-					syncErr = errors.Join(syncErr, fmt.Errorf("reconcile %s: %w", e.Name(), err))
+					syncErr = errors.Join(syncErr, fmt.Errorf("reconcile %s: %w", name, err))
 				}
 			}
-			m.replaceInstance(e.Name(), inst)
+			m.replaceInstance(name, inst)
 		}()
 	}
 	return syncErr
@@ -368,6 +393,11 @@ func (m *Manager) prepareInstance(ctx context.Context, name string, info Info, o
 		if meta, ok, err := st.GetPluginMeta(ctx, name); err != nil {
 			return inst, err
 		} else if ok {
+			if origin == nil && meta.Checksum == "" && meta.Trust == "" && meta.Signer == "" && len(meta.Config) > 0 {
+				if err := m.flushStoredConfig(ctx, name, meta, info.Config); err != nil {
+					return inst, err
+				}
+			}
 			if origin == nil && (meta.Checksum != "" || meta.Trust != "" || meta.Signer != "") {
 				stored, err := m.managedOrigin(name, meta)
 				if err != nil {
@@ -456,6 +486,7 @@ func (m *Manager) startInstance(ctx context.Context, inst *instance) error {
 		}
 	}
 	inst.rt, inst.jobRt = rt, jobRt
+	inst.guardPolicies = rt.guardPolicies()
 	inst.enabled = true
 	inst.state = "loaded"
 	inst.health = "ok"
@@ -495,7 +526,10 @@ func (m *Manager) persistMeta(ctx context.Context, current *instance) error {
 			return st.UpdatePluginState(ctx, inst.info.Name, inst.state, inst.lastErr)
 		}
 	}
-	manifest, _ := json.Marshal(inst.info.Manifest)
+	manifest, err := json.Marshal(storedManifest{Manifest: inst.info.Manifest, GuardPolicies: inst.guardPolicies})
+	if err != nil {
+		return err
+	}
 	var cfg []byte
 	if values := inst.publicValues(); values != nil {
 		cfg, _ = json.Marshal(values)
@@ -672,8 +706,7 @@ func (m *Manager) activateCandidate(parent context.Context, inst *instance, a ac
 		}
 		if !a.restore {
 			if inst.config != nil && len(inst.config.importSecrets) != 0 {
-				values := inst.config.all()
-				if err := m.writeSecrets(ctx, inst, values, values); err != nil {
+				if err := m.writeSecrets(ctx, inst.info.Name, inst.config.importSecrets); err != nil {
 					return err
 				}
 			}
@@ -861,11 +894,10 @@ func (m *Manager) Reload(ctx context.Context, name string) error {
 		m.mu.RUnlock()
 		return ErrPluginNotFound
 	}
-	wasEnabled := old.enabled || len(old.denyWhileStopped) > 0
-	recoverEnabled := !wasEnabled && old.loadFailed && old.state == "error"
 	m.mu.RUnlock()
-	if recoverEnabled {
-		wasEnabled = m.enabledOption(ctx, name)
+	wasEnabled, err := m.enabledBeforeSwap(ctx, name)
+	if err != nil {
+		return err
 	}
 	info, err := loadManifest(filepath.Join(m.pluginDir(), name), name)
 	if err != nil {
@@ -930,13 +962,13 @@ func (m *Manager) reserveInstance(name string) (func(), error) {
 }
 
 func (m *Manager) replaceInstance(name string, next *instance) {
+	if next.loadFailed {
+		next.guardPolicies = m.failurePolicies(name, next)
+	}
 	m.mu.Lock()
 	old := m.instances[name]
 	if old != nil {
 		next.installedAt = old.installedAt
-		if next.loadFailed {
-			next.denyWhileStopped = old.unavailableGuards()
-		}
 	} else {
 		if next.installedAt.IsZero() {
 			next.installedAt = time.Now()

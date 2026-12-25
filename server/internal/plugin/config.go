@@ -584,7 +584,8 @@ func (s *ConfigSchema) MaskSecrets(values map[string]any) map[string]any {
 type configState struct {
 	mu            sync.RWMutex
 	values        map[string]any
-	importSecrets map[string]bool // guarded by beginChange until activation or save commits
+	readErr       error             // incomplete durable snapshot, never a source for writes
+	importSecrets map[string]string // guarded by beginChange until activation or save commits
 }
 
 func newConfigState(values map[string]any) *configState {

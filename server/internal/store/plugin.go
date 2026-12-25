@@ -128,6 +128,28 @@ func (m *Mysql) UpsertPluginMeta(ctx context.Context, p PluginMeta) error {
 	return err
 }
 
+// ListEnabledPlugins also finds names whose live directory or metadata is
+// missing. The enable option survives a failed load and is authoritative.
+func (m *Mysql) ListEnabledPlugins(ctx context.Context) ([]string, error) {
+	rows, err := m.db.Statements(ctx).QueryContext(ctx,
+		`SELECT k FROM options WHERE k LIKE 'plugin!_enabled:%' ESCAPE '!' AND v = '1' ORDER BY k`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		if name, ok := strings.CutPrefix(key, "plugin_enabled:"); ok {
+			names = append(names, name)
+		}
+	}
+	return names, rows.Err()
+}
+
 func (m *Mysql) ListPluginMeta(ctx context.Context) ([]PluginMeta, error) {
 	rows, err := m.db.Statements(ctx).QueryContext(ctx,
 		`SELECT name, version, hook_api, runtime, manifest, config, schema_version,

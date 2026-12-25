@@ -148,19 +148,21 @@ var errSwapUncertain = errors.New("plugin activation outcome unknown; recovery r
 // original fields keeps receipts from earlier installations readable.
 type rollbackReceipt struct {
 	bundleOrigin
-	Public json.RawMessage `json:"public,omitempty"`
+	Public        json.RawMessage `json:"public,omitempty"`
+	GuardPolicies map[string]bool `json:"guardPolicies"`
 }
 
-// Previous is nil for a first installation. Rollback moves the outgoing
-// version into quarantine instead of overwriting the incoming backup.
+// Previous records a physical tree, not whether a plugin is enabled. A
+// missing tree can still have a previously activated policy to protect.
 type swapIntent struct {
-	Incoming bundleOrigin
-	Previous *bundleOrigin
-	Rollback bool
-	Tracked  bool // ID also names a row updated inside the activation transaction
-	Marker   bool // platform stores without the SQL installation ledger
-	Staged   bool // previous tree and public receipt await promotion
-	ID       string
+	Incoming       bundleOrigin
+	Previous       *bundleOrigin
+	PreviousGuards map[string]bool `json:"previousGuards"`
+	Rollback       bool
+	Tracked        bool // ID also names a row updated inside the activation transaction
+	Marker         bool // platform stores without the SQL installation ledger
+	Staged         bool // previous tree and public receipt await promotion
+	ID             string
 }
 
 func (m *Manager) pendingIntent(name string) (swapIntent, error) {
@@ -297,7 +299,7 @@ func (m *Manager) checkPending(ctx context.Context, name string) error {
 	return nil
 }
 
-func (m *Manager) recoverSwaps(ctx context.Context) (map[string]bool, error) {
+func (m *Manager) recoverSwaps(ctx context.Context) (map[string]error, error) {
 	entries, err := os.ReadDir(filepath.Join(m.stateDir(), "pending"))
 	if os.IsNotExist(err) {
 		return nil, nil
@@ -305,7 +307,7 @@ func (m *Manager) recoverSwaps(ctx context.Context) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	blocked := make(map[string]bool)
+	blocked := make(map[string]error)
 	for _, e := range entries {
 		name, ok := strings.CutSuffix(e.Name(), ".json")
 		if !ok || !nameRe.MatchString(name) {
@@ -316,8 +318,9 @@ func (m *Manager) recoverSwaps(ctx context.Context) (map[string]bool, error) {
 			return nil, err
 		}
 		if err := m.recoverSwap(ctx, name); err != nil {
-			blocked[name] = true
-			m.replaceInstance(name, failedInstance(name, fmt.Errorf("recover plugin: %w", err)))
+			// Publish in discovery order. Stray journals must not consume
+			// the slots reserved for enabled plugins before discovery.
+			blocked[name] = fmt.Errorf("recover plugin: %w", err)
 			slog.Warn("plugin: recovery failed", "plugin", name, "error", err)
 		}
 		done()
@@ -503,9 +506,13 @@ func (m *Manager) swap(ctx context.Context, source string, j swapIntent, enabled
 	if err := m.flushLegacyConfig(ctx, name); err != nil {
 		return err
 	}
+	if enabled {
+		j.PreviousGuards = m.currentPolicies(name)
+	}
 	if j.Previous != nil && !j.Rollback && j.Previous.TreeSHA != "" {
 		j.Staged = true
 		receipt.bundleOrigin = *j.Previous
+		receipt.GuardPolicies = j.PreviousGuards
 		if !j.Previous.Blocked {
 			receipt.Public, snapshot, err = m.upgradeConfig(ctx, info)
 			if err != nil {
@@ -596,19 +603,19 @@ func (m *Manager) swap(ctx context.Context, source string, j swapIntent, enabled
 		}
 		failure := fmt.Errorf("plugin activation failed: %w", err)
 		if err := restoreTrees(); err != nil {
-			return errors.Join(failure, err)
+			failure = errors.Join(failure, err)
+			m.replaceInstance(name, failedInstance(name, failure))
+			return failure
 		}
-		if j.Previous == nil {
-			m.removeInstance(name)
-		} else {
-			if restoreErr := load(*j.Previous, true); restoreErr != nil {
+		if j.Previous != nil {
+			if restoreErr := load(*j.Previous, true); restoreErr == nil {
+				return errors.Join(failure, m.clearPending(j))
+			} else {
 				failure = errors.Join(failure, restoreErr)
-				m.mu.Lock()
-				if inst := m.instances[name]; inst != nil {
-					inst.state, inst.health, inst.lastErr = "error", "error", failure.Error()
-				}
-				m.mu.Unlock()
 			}
+		}
+		if enabled || j.Previous != nil {
+			m.replaceInstance(name, failedInstance(name, failure))
 		}
 		return errors.Join(failure, m.clearPending(j))
 	}

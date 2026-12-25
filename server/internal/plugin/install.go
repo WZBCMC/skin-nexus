@@ -168,7 +168,10 @@ func (m *Manager) InstallBundle(ctx context.Context, zipPath string, opts Instal
 	if len(plan.AddedPermissions) > 0 && !opts.Consent {
 		return &InstallResult{Plan: plan, State: "consent", Source: source, Inspection: insp}, ErrConsentRequired
 	}
-	wasEnabled := m.enabledBeforeSwap(ctx, info.Name)
+	wasEnabled, err := m.enabledBeforeSwap(ctx, info.Name)
+	if err != nil {
+		return nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -200,12 +203,15 @@ func (m *Manager) InstallBundle(ctx context.Context, zipPath string, opts Instal
 	return &InstallResult{Plan: plan, State: st.State, Source: source, Inspection: insp}, nil
 }
 
-func (m *Manager) enabledBeforeSwap(ctx context.Context, name string) bool {
+func (m *Manager) enabledBeforeSwap(ctx context.Context, name string) (bool, error) {
 	m.mu.RLock()
 	inst := m.instances[name]
-	running := inst != nil && (inst.enabled || len(inst.denyWhileStopped) > 0)
+	running := inst != nil && inst.enabled
 	m.mu.RUnlock()
-	return running || m.enabledOption(ctx, name)
+	if running {
+		return true, nil
+	}
+	return m.readEnabledOption(ctx, name)
 }
 
 func (m *Manager) statusOf(name string) *Status {
@@ -301,13 +307,17 @@ func (m *Manager) Rollback(ctx context.Context, name string) error {
 		return err
 	}
 	j := swapIntent{ID: txID(), Incoming: origin, Rollback: true}
+	enabled, err := m.enabledBeforeSwap(ctx, name)
+	if err != nil {
+		return err
+	}
 	if st := m.installTxStore(); st != nil {
 		if err := st.CreateInstallTx(ctx, InstallTxRecord{ID: j.ID, Kind: "rollback", Plugin: name, ToVersion: origin.Version, Source: origin.Source, State: "verifying", ActorUID: ActorFromContext(ctx)}); err != nil {
 			return err
 		}
 		j.Tracked = true
 	}
-	if err := m.swap(ctx, backup, j, m.enabledBeforeSwap(ctx, name), receipt.Public); err != nil {
+	if err := m.swap(ctx, backup, j, enabled, receipt.Public); err != nil {
 		if j.Tracked && !errors.Is(err, errSwapUncertain) {
 			work, cancel := m.workContext(ctx, 5*time.Second)
 			defer cancel()
@@ -405,10 +415,8 @@ func (m *Manager) stopRuntime(name string, replacing bool) {
 		return
 	}
 	rt, jobRt := inst.rt, inst.jobRt
-	if replacing {
-		inst.denyWhileStopped = inst.unavailableGuards()
-	} else {
-		inst.denyWhileStopped = nil
+	if !replacing {
+		inst.guardPolicies = nil
 	}
 	inst.rt, inst.jobRt = nil, nil
 	inst.enabled = false

@@ -57,6 +57,17 @@ func (m *memPlatformStore) GetOption(_ context.Context, k string) (string, bool,
 	v, ok := m.opts[k]
 	return v, ok, nil
 }
+func (m *memPlatformStore) ListEnabledPlugins(_ context.Context) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var names []string
+	for key, value := range m.opts {
+		if name, ok := strings.CutPrefix(key, optionKey("")); ok && value == "1" {
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
 func (m *memPlatformStore) SetOption(_ context.Context, k, v string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

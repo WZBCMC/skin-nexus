@@ -12,14 +12,11 @@ func (m *Manager) EmitEvent(ctx context.Context, kind string, p EventPayload) {
 	m.emit(eventGeneric, p)
 }
 
-// Called under Manager.mu. Retain policy only, never a retired VM or JS
-// closure. A second failed replacement inherits the same obligations.
-func (inst *instance) unavailableGuards() map[string]bool {
-	if inst.rt == nil {
-		return inst.denyWhileStopped
-	}
+// Registration is sealed before publication. Keep only the set of kinds
+// with at least one fail-closed handler, never the JS closures.
+func (rt *runtime) guardPolicies() map[string]bool {
 	deny := make(map[string]bool)
-	for kind, entries := range inst.rt.hooks.guards {
+	for kind, entries := range rt.hooks.guards {
 		for _, g := range entries {
 			if g.failClosed {
 				deny[kind] = true
@@ -51,7 +48,7 @@ func (m *Manager) CheckGuard(ctx context.Context, kind string, p EventPayload) e
 	for _, name := range m.order {
 		inst := m.instances[name]
 		if !inst.enabled || inst.rt == nil {
-			if inst.denyWhileStopped[kind] {
+			if inst.guardPolicies[kind] {
 				targets = append(targets, target{plugin: name, failClosed: true})
 			}
 			continue

@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -124,13 +125,14 @@ func (m *Manager) cleanupStaging(owner string) error {
 		return err
 	}
 	if !fi.IsDir() {
-		return ErrDigestMismatch
+		return &os.PathError{Op: "open staging directory", Path: root, Err: os.ErrInvalid}
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return err
 	}
 	seen := make(map[string]bool)
+	var failures []error
 	for _, e := range entries {
 		if e.Type()&os.ModeSymlink != 0 {
 			continue
@@ -138,7 +140,7 @@ func (m *Manager) cleanupStaging(owner string) error {
 		key := e.Name()
 		if owner == "" && (e.IsDir() && stageID.MatchString(key) || e.Type().IsRegular() && legacyZIP.MatchString(key)) {
 			if err := os.RemoveAll(filepath.Join(root, key)); err != nil {
-				return err
+				failures = append(failures, err)
 			}
 			continue
 		}
@@ -153,13 +155,14 @@ func (m *Manager) cleanupStaging(owner string) error {
 		seen[base] = true
 		s, err := acquireStage(filepath.Join(root, base))
 		if err != nil {
-			return err
+			failures = append(failures, fmt.Errorf("lock %s: %w", base, err))
+			continue
 		}
 		if s != nil {
 			if err := s.remove(); err != nil {
-				return err
+				failures = append(failures, err)
 			}
 		}
 	}
-	return syncDir(root)
+	return errors.Join(append(failures, syncDir(root))...)
 }

@@ -26,6 +26,10 @@ func (p pluginStore) SetOption(ctx context.Context, k, v string) error {
 	return p.st.SetOption(ctx, k, v)
 }
 
+func (p pluginStore) ListEnabledPlugins(ctx context.Context) ([]string, error) {
+	return p.st.ListEnabledPlugins(ctx)
+}
+
 func (p pluginStore) GetPluginConfig(ctx context.Context, name string) ([]byte, bool, error) {
 	raw, err := p.st.GetPluginConfig(ctx, name)
 	if errors.Is(err, store.ErrNotFound) {

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 )
 
 var (
@@ -93,67 +95,84 @@ func (m *Manager) loadConfig(ctx context.Context, name string, info Info, snapsh
 	if err != nil {
 		return nil, nil, err
 	}
-	raw := map[string]any{}
-	legacy := make(map[string]bool)
-	if st := m.platformStore(); st != nil {
-		data := snapshot
-		if data == nil {
-			data, _, err = st.GetPluginConfig(ctx, name)
-			if err != nil {
-				return schema, newConfigState(nil), err
-			}
-		}
-		raw, err = decodePublicConfig(data)
-		if err != nil {
-			return schema, newConfigState(nil), err
-		}
-		for _, f := range schema.secrets {
-			obj := f.parent(raw, false)
-			previous, present := obj[f.name]
-			delete(obj, f.name)
-			ct, nonce, _, ok, err := st.GetPluginSecret(ctx, name, f.key)
-			if err != nil {
-				return schema, newConfigState(nil), err
-			}
-			if !ok {
-				// Older hosts stored nested secrets in public JSON. Promote
-				// them atomically with the sanitized metadata, never from a
-				// rollback receipt and never over an existing ciphertext.
-				if snapshot == nil && len(f.parents) > 0 && present && previous != "" && previous != nil {
-					obj[f.name] = previous
-					legacy[f.key] = true
-				}
-				continue
-			}
-			if m.cfg.SecretBox == nil {
-				return schema, newConfigState(nil), ErrPluginNoSecrets
-			}
-			plain, err := m.cfg.SecretBox.OpenString(ct, nonce)
-			if err != nil {
-				return schema, newConfigState(nil), fmt.Errorf("secret %s: %w", f.key, err)
-			}
-			if obj := f.parent(raw, true); obj != nil {
-				obj[f.name] = plain
-			}
-		}
+	cfg := newConfigState(nil)
+	raw, legacy, err := m.readConfig(ctx, name, schema, snapshot)
+	if err != nil {
+		// A partially read configuration cannot distinguish an absent
+		// secret from one that has yet to be read. Keep the form read-only.
+		cfg.readErr = err
+		return schema, cfg, err
 	}
+	cfg.importSecrets = legacy
 	values, err := schema.Normalize(raw)
 	if err != nil {
 		// An unrelated invalid public setting must not erase the valid
 		// secrets needed by the repair form. Never expose arbitrary raw
 		// configuration (it may contain unknown fields).
-		cfg := newConfigState(nil)
 		for _, f := range schema.secrets {
 			if v, ok := f.parent(raw, false)[f.name].(string); ok {
 				f.parent(cfg.values, true)[f.name] = v
 			}
 		}
-		cfg.importSecrets = legacy
 		return schema, cfg, err
 	}
-	cfg := newConfigState(values)
-	cfg.importSecrets = legacy
+	cfg.values = values
 	return schema, cfg, nil
+}
+
+// Read every secret before returning a writable snapshot. Only the SQL
+// configuration may supply a legacy plaintext. A rollback receipt or an
+// upgrade projection can never override or create a secret.
+func (m *Manager) readConfig(ctx context.Context, name string, schema *ConfigSchema, snapshot []byte) (map[string]any, map[string]string, error) {
+	st := m.platformStore()
+	if st == nil {
+		return map[string]any{}, nil, nil
+	}
+	data := snapshot
+	if data == nil {
+		var err error
+		data, _, err = st.GetPluginConfig(ctx, name)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	raw, err := decodePublicConfig(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	legacy := make(map[string]string)
+	for _, f := range schema.secrets {
+		obj := f.parent(raw, false)
+		previous := obj[f.name]
+		delete(obj, f.name)
+		ct, nonce, _, ok, err := st.GetPluginSecret(ctx, name, f.key)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ok && (snapshot != nil || previous == nil || previous == "") {
+			continue
+		}
+		if m.cfg.SecretBox == nil {
+			return nil, nil, ErrPluginNoSecrets
+		}
+		if !ok {
+			s, valid := previous.(string)
+			if !valid {
+				return nil, nil, &ConfigError{Path: f.name, Message: "invalid legacy secret"}
+			}
+			obj[f.name] = s
+			legacy[f.key] = s
+			continue
+		}
+		plain, err := m.cfg.SecretBox.OpenString(ct, nonce)
+		if err != nil {
+			return nil, nil, fmt.Errorf("secret %s: %w", f.key, err)
+		}
+		if obj := f.parent(raw, true); obj != nil {
+			obj[f.name] = plain
+		}
+	}
+	return raw, legacy, nil
 }
 
 // PluginConfig returns the schema and masked values for the admin form.
@@ -201,6 +220,9 @@ func (m *Manager) SavePluginConfig(ctx context.Context, name string, values map[
 	if schema == nil {
 		return nil, ErrPluginNoConfig
 	}
+	if inst.config.readErr != nil {
+		return nil, inst.config.readErr
+	}
 	old := inst.config.all()
 	st := m.platformStore()
 	if st == nil {
@@ -210,6 +232,10 @@ func (m *Manager) SavePluginConfig(ctx context.Context, name string, values map[
 	for _, f := range schema.secrets {
 		obj := f.parent(input, false)
 		v, present := obj[f.name]
+		prior, stored := f.parent(old, false)[f.name]
+		if (present || stored) && m.cfg.SecretBox == nil {
+			return nil, ErrPluginNoSecrets
+		}
 		if present && v != secretMask {
 			if v == nil {
 				return nil, &ConfigError{Path: f.name, Message: "must not be null"}
@@ -220,7 +246,7 @@ func (m *Manager) SavePluginConfig(ctx context.Context, name string, values map[
 			continue
 		}
 		delete(obj, f.name)
-		if prior, ok := f.parent(old, false)[f.name]; ok {
+		if stored {
 			if parent := f.parent(input, true); parent != nil {
 				parent[f.name] = prior
 			}
@@ -230,11 +256,24 @@ func (m *Manager) SavePluginConfig(ctx context.Context, name string, values map[
 	if err != nil {
 		return nil, err
 	}
-	if err := m.saveConfig(ctx, inst, values, normalized, old); err != nil {
+	// An empty string is an explicit deletion. Omitted or masked fields
+	// only need writing if they are still awaiting migration from JSON.
+	changes := make(map[string]string)
+	for _, f := range schema.secrets {
+		if f.parent(values, false)[f.name] == "" {
+			changes[f.key] = ""
+		} else if v, ok := f.parent(normalized, false)[f.name].(string); ok {
+			if _, pending := inst.config.importSecrets[f.key]; pending || f.parent(old, false)[f.name] != v {
+				changes[f.key] = v
+			}
+		}
+	}
+	if err := m.saveConfig(ctx, name, schema, normalized, changes); err != nil {
 		return nil, err
 	}
+	inst.config.importSecrets = nil
 	inst.config.replace(normalized)
-	m.audit(ctx, "plugin_config_update", map[string]any{"plugin": name, "keys": sortedKeys(values)})
+	m.audit(ctx, "plugin_config_update", map[string]any{"plugin": name, "keys": slices.Sorted(maps.Keys(values))})
 	return m.PluginConfig(name)
 }
 
@@ -244,89 +283,117 @@ func (m *Manager) flushLegacyConfig(ctx context.Context, name string) error {
 	m.mu.RLock()
 	inst := m.instances[name]
 	m.mu.RUnlock()
-	if inst == nil || inst.config == nil || len(inst.config.importSecrets) == 0 {
-		return nil
-	}
-	raw, _, err := m.platformStore().GetPluginConfig(ctx, name)
-	if err != nil {
-		return err
-	}
-	values, err := decodePublicConfig(raw)
-	if err != nil {
-		return err
-	}
-	old := inst.config.all()
-	inst.configSchema.stripSecrets(values)
-	for _, f := range inst.configSchema.secrets {
-		if inst.config.importSecrets[f.key] {
-			v, ok := f.parent(old, false)[f.name].(string)
-			parent := f.parent(values, true)
-			if !ok || parent == nil {
-				return &ConfigError{Path: f.name, Message: "invalid legacy secret"}
-			}
-			parent[f.name] = v
+	if inst == nil || inst.configSchema == nil {
+		// The live tree or its receipt can fail before loadConfig runs.
+		// In that case the stored manifest is the only available schema.
+		st := m.platformStore()
+		if st == nil {
+			return nil
 		}
-	}
-	return m.saveConfig(ctx, inst, nil, values, old)
-}
-
-func (m *Manager) saveConfig(ctx context.Context, inst *instance, input, normalized, old map[string]any) error {
-	name, schema, st := inst.info.Name, inst.configSchema, m.platformStore()
-	public := cloneJSON(normalized).(map[string]any)
-	schema.stripSecrets(public)
-	raw, err := json.Marshal(public)
-	if err != nil {
-		return err
-	}
-	if err := m.withActivation(ctx, func(ctx context.Context) error {
-		for _, f := range schema.secrets {
-			if f.parent(input, false)[f.name] == "" {
-				if err := st.DeletePluginSecret(ctx, name, f.key); err != nil {
-					return err
-				}
-			}
-		}
-		if err := m.writeSecrets(ctx, inst, normalized, old); err != nil {
+		meta, ok, err := st.GetPluginMeta(ctx, name)
+		if err != nil || !ok {
 			return err
 		}
-		return st.SetPluginConfig(ctx, name, raw)
-	}); err != nil {
+		return m.flushStoredConfig(ctx, name, meta, nil)
+	}
+	if inst.config.readErr != nil {
+		return inst.config.readErr
+	}
+	if len(inst.config.importSecrets) == 0 {
+		return nil
+	}
+	if err := m.importLegacyConfig(ctx, name, inst.configSchema); err != nil {
 		return err
 	}
 	inst.config.importSecrets = nil
 	return nil
 }
 
-func (m *Manager) writeSecrets(ctx context.Context, inst *instance, values, old map[string]any) error {
-	for _, f := range inst.configSchema.secrets {
-		s, ok := f.parent(values, false)[f.name].(string)
-		if !ok || (!inst.config.importSecrets[f.key] && f.parent(old, false)[f.name] == s) {
-			continue
-		}
-		if m.cfg.SecretBox == nil {
-			return ErrPluginNoSecrets
-		}
-		ct, nonce, err := m.cfg.SecretBox.SealString(s)
+// A manual change can remove an entire group (or the whole config block)
+// before the legacy fields are loaded. Protect the previous schema first.
+func (m *Manager) flushStoredConfig(ctx context.Context, name string, meta PluginMetaRecord, incoming *ConfigSpec) error {
+	if len(meta.Manifest) == 0 || len(meta.Config) == 0 {
+		return nil
+	}
+	var stored Manifest
+	if err := json.Unmarshal(meta.Manifest, &stored); err != nil {
+		return err
+	}
+	if stored.Config == nil {
+		return nil
+	}
+	if incoming != nil && bytes.Equal(stored.Config.Schema, incoming.Schema) {
+		return nil
+	}
+	schema, err := parseConfigSchema(stored.Config.Schema)
+	if err != nil {
+		return err
+	}
+	if len(schema.secrets) == 0 {
+		return nil
+	}
+	raw, err := decodePublicConfig(meta.Config)
+	if err != nil {
+		return err
+	}
+	var retained map[string]bool
+	if incoming != nil {
+		next, err := parseConfigSchema(incoming.Schema)
 		if err != nil {
 			return err
 		}
-		if err := m.platformStore().SetPluginSecret(ctx, inst.info.Name, f.key, ct, nonce, m.cfg.SecretBox.KeyVersion()); err != nil {
-			return err
+		retained = next.SecretFields()
+	}
+	for _, f := range schema.secrets {
+		if _, exists := f.parent(raw, false)[f.name]; exists && !retained[f.key] {
+			return m.importLegacyConfig(ctx, name, schema)
 		}
 	}
 	return nil
 }
 
-func sortedKeys(m map[string]any) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
+func (m *Manager) importLegacyConfig(ctx context.Context, name string, schema *ConfigSchema) error {
+	values, legacy, err := m.readConfig(ctx, name, schema, nil)
+	if err != nil {
+		return err
 	}
-	// stable audit output; sort.Strings is not worth another import here.
-	for i := 1; i < len(out); i++ {
-		for j := i; j > 0 && out[j] < out[j-1]; j-- {
-			out[j], out[j-1] = out[j-1], out[j]
+	return m.saveConfig(ctx, name, schema, values, legacy)
+}
+
+func (m *Manager) saveConfig(ctx context.Context, name string, schema *ConfigSchema, normalized map[string]any, changes map[string]string) error {
+	public := cloneJSON(normalized).(map[string]any)
+	schema.stripSecrets(public)
+	raw, err := json.Marshal(public)
+	if err != nil {
+		return err
+	}
+	return m.withActivation(ctx, func(ctx context.Context) error {
+		if err := m.writeSecrets(ctx, name, changes); err != nil {
+			return err
+		}
+		return m.platformStore().SetPluginConfig(ctx, name, raw)
+	})
+}
+
+func (m *Manager) writeSecrets(ctx context.Context, name string, changes map[string]string) error {
+	for _, key := range slices.Sorted(maps.Keys(changes)) {
+		if m.cfg.SecretBox == nil {
+			return ErrPluginNoSecrets
+		}
+		s := changes[key]
+		if s == "" {
+			if err := m.platformStore().DeletePluginSecret(ctx, name, key); err != nil {
+				return err
+			}
+			continue
+		}
+		ct, nonce, err := m.cfg.SecretBox.SealString(s)
+		if err != nil {
+			return err
+		}
+		if err := m.platformStore().SetPluginSecret(ctx, name, key, ct, nonce, m.cfg.SecretBox.KeyVersion()); err != nil {
+			return err
 		}
 	}
-	return out
+	return nil
 }
