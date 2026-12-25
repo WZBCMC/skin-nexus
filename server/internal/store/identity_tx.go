@@ -136,11 +136,16 @@ func visitKeyBatches[K int64 | string](ctx context.Context, tx *dbx.Tx, keys []K
 	return nil
 }
 
-// Every player in names is already locked. Read candidate keys without
+type playerMapping struct {
+	uuid string
+	pid  int64
+}
+
+// Every player in pids is already locked. Read candidate keys without
 // locking the player_id index, then lock the authoritative mappings in
 // exactly the same order as remapping. Keep these locks through COMMIT.
-func deletePlayerMappings(ctx context.Context, tx *dbx.Tx, names map[int64]string) ([][2]string, error) {
-	candidates, err := mappingRows(ctx, tx, slices.Sorted(maps.Keys(names)), "SELECT uuid, player_id FROM uuid_map WHERE player_id IN ", "")
+func lockPlayerMappings(ctx context.Context, tx *dbx.Tx, pids []int64) ([]playerMapping, error) {
+	candidates, err := mappingRows(ctx, tx, pids, "SELECT uuid, player_id FROM uuid_map WHERE player_id IN ", "")
 	if err != nil {
 		return nil, err
 	}
@@ -149,17 +154,29 @@ func deletePlayerMappings(ctx context.Context, tx *dbx.Tx, names map[int64]strin
 	if err != nil {
 		return nil, err
 	}
-	var retired [][2]string
+	mappings := make([]playerMapping, 0, len(ids))
 	for _, id := range ids {
 		pid := locked[id]
 		if !pid.Valid || pid != candidates[id] {
 			return nil, errIdentityChanged
 		}
-		if _, err := tx.ExecContext(ctx, "DELETE FROM uuid_map WHERE uuid=? AND player_id=?", id, pid.Int64); err != nil {
+		mappings = append(mappings, playerMapping{uuid: id, pid: pid.Int64})
+	}
+	return mappings, nil
+}
+
+func deletePlayerMappings(ctx context.Context, tx *dbx.Tx, names map[int64]string) ([][2]string, error) {
+	mappings, err := lockPlayerMappings(ctx, tx, slices.Sorted(maps.Keys(names)))
+	if err != nil {
+		return nil, err
+	}
+	var retired [][2]string
+	for _, row := range mappings {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM uuid_map WHERE uuid=? AND player_id=?", row.uuid, row.pid); err != nil {
 			return nil, err
 		}
-		if id != "" {
-			retired = append(retired, [2]string{id, names[pid.Int64]})
+		if row.uuid != "" {
+			retired = append(retired, [2]string{row.uuid, names[row.pid]})
 		}
 	}
 	return retired, nil

@@ -377,7 +377,9 @@ func main() {
 	})
 	slog.Info("plugins", "market", cfg.PluginMarketURL, "trustKeys", len(trustKeys), "stateDir", cfg.PluginStateDir, "uploadMax", cfg.PluginUploadMax)
 	if err := pluginHost.Load(cfg.PluginsDir); err != nil {
-		slog.Info("plugins: load", "plugins_dir", cfg.PluginsDir, "error", err)
+		// CheckGuard keeps protected operations unavailable if Load could
+		// not establish the enabled set. Keep diagnostics accessible.
+		slog.Error("plugins: startup discovery or reconciliation failed", "plugins_dir", cfg.PluginsDir, "error", err)
 	} else if n := len(pluginHost.List()); n > 0 {
 		slog.Info("plugins: scanned from", "n", n, "plugins_dir", cfg.PluginsDir)
 	}
@@ -830,41 +832,7 @@ func main() {
 			}
 		}
 	}
-	// Union profile lifecycle on user deletion (2026-10-23 hardening):
-	// announce SyncProfileDelete per player so the hub (and cross-site
-	// clients) retire the profiles — best-effort async, 5s bound per
-	// announcement, never blocks or fails the admin response. Failures are
-	// audited with a FRESH context (the sync ctx is the thing that just
-	// expired) and logged — same shape as webapi's union_sync_create_failed.
-	admin.OnUserDeleted = func(uid int64, players [][2]string) {
-		if unionOut == nil || !unionOut.Enabled() {
-			return
-		}
-		if !backend.UnionTasks.TryGo(func(parent context.Context) {
-			for _, p := range players {
-				if parent.Err() != nil {
-					slog.Warn("union sync delete interrupted", "uid", uid)
-					return
-				}
-				uuid, name := p[0], p[1]
-				ctx, cancel := context.WithTimeout(parent, 5*time.Second)
-				err := unionOut.SyncProfileDelete(ctx, uuid)
-				cancel()
-				if err != nil {
-					audit, finish := context.WithTimeout(parent, 2*time.Second)
-					st.InsertAudit(audit, 0, "union_sync_delete_failed",
-						map[string]interface{}{"uid": uid, "uuid": uuid, "name": name, "error": err.Error()})
-					finish()
-					slog.Warn("union sync delete failed", "uid", uid, "uuid", uuid, "name", name, "error", err)
-				}
-			}
-		}) {
-			slog.Warn("union sync delete queue unavailable", "uid", uid, "profiles", len(players))
-			audit, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			st.InsertAudit(audit, 0, "union_sync_delete_failed", map[string]any{"uid": uid, "error": "union sync queue unavailable"})
-		}
-	}
+	admin.OnUserDeleted = backend.SyncDeletedAccount
 	admin.SetSharedClientID(cfg.SharedClientID) // guards shared launcher client deletion
 	// Admin player deletion (B3): same best-effort union announcement as
 	// user deletion — retire the profile on the hub so cross-site clients

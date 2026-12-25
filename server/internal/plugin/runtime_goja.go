@@ -214,6 +214,9 @@ func (rt *runtime) installAPI() {
 				if !rt.info.hasPermission(PermConfig) {
 					rt.throw(errors.New("missing permission config"))
 				}
+				if rt.config != nil && rt.config.uncertain.Load() {
+					rt.throw(errConfigUncertain)
+				}
 				v, ok := rt.config.get(call.Argument(0).String())
 				if !ok {
 					return goja.Undefined()
@@ -223,6 +226,9 @@ func (rt *runtime) installAPI() {
 			"all": func(call goja.FunctionCall) goja.Value {
 				if !rt.info.hasPermission(PermConfig) {
 					rt.throw(errors.New("missing permission config"))
+				}
+				if rt.config != nil && rt.config.uncertain.Load() {
+					rt.throw(errConfigUncertain)
 				}
 				return rt.vm.ToValue(rt.config.all())
 			},

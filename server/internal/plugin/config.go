@@ -9,34 +9,37 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // ConfigSchema is the supported JSON Schema subset. It deliberately supports
 // only what the generated admin form and runtime can validate identically;
 // exotic JSON Schema keywords are rejected by parseConfigSchema.
 type ConfigSchema struct {
-	Raw     json.RawMessage
-	Fields  []*ConfigField
-	ByName  map[string]*ConfigField
-	Order   []string
-	secrets []secretField
+	Raw       json.RawMessage
+	Fields    []*ConfigField
+	ByName    map[string]*ConfigField
+	Order     []string
+	secrets   []secretField
+	ambiguous []secretField // historical declarations only, never used by a VM
 }
 
 type ConfigField struct {
-	Name        string
-	Type        string
-	Title       string
-	Description string
-	UI          string
-	Secret      bool
-	Required    bool
-	Default     any
-	Enum        []any
-	Minimum     *float64
-	Maximum     *float64
-	Items       string
-	Properties  []*ConfigField
-	ByName      map[string]*ConfigField
+	Name           string
+	Type           string
+	Title          string
+	Description    string
+	UI             string
+	Secret         bool
+	Required       bool
+	Default        any
+	Enum           []any
+	Minimum        *float64
+	Maximum        *float64
+	Items          string
+	sensitiveItems bool
+	Properties     []*ConfigField
+	ByName         map[string]*ConfigField
 }
 
 type ConfigError struct {
@@ -52,6 +55,12 @@ func (e *ConfigError) Error() string {
 }
 
 func parseConfigSchema(raw json.RawMessage) (*ConfigSchema, error) {
+	return decodeConfigSchema(raw, false)
+}
+
+// Historical mode is for inspecting stored values before replacement only.
+// Validation at the package, VM and admin boundaries always uses strict mode.
+func decodeConfigSchema(raw json.RawMessage, historical bool) (*ConfigSchema, error) {
 	if len(raw) == 0 {
 		return nil, fmt.Errorf("config schema is empty")
 	}
@@ -87,7 +96,7 @@ func parseConfigSchema(raw json.RawMessage) (*ConfigSchema, error) {
 		s.ByName[name] = f
 		s.Order = append(s.Order, name)
 	}
-	if err := s.indexSecrets(nil, s.Fields); err != nil {
+	if err := s.indexSecrets(nil, s.Fields, historical); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -174,9 +183,7 @@ func parseConfigField(name string, raw json.RawMessage, required bool) (*ConfigF
 				return nil, fmt.Errorf("config field %q items: %w", name, err)
 			}
 		}
-		if items.Format == "secret" || items.XUI == "password" {
-			return nil, fmt.Errorf("config field %q: array items cannot be secrets", name)
-		}
+		f.sensitiveItems = items.Format == "secret" || items.XUI == "password"
 		if items.Type == "" {
 			items.Type = "string"
 		}
@@ -503,17 +510,14 @@ type secretField struct {
 	name, key string
 }
 
-func (s *ConfigSchema) indexSecrets(parents []string, fields []*ConfigField) error {
-	var names []string
+func (s *ConfigSchema) indexSecrets(parents []string, fields []*ConfigField, historical bool) error {
+	var siblings []secretField
 	for _, f := range fields {
 		path := append(parents, f.Name)
-		if f.Secret {
-			for _, other := range names {
-				if strings.EqualFold(other, f.Name) {
-					return fmt.Errorf("secret fields %q and %q differ only in case", other, f.Name)
-				}
+		if f.Secret || f.sensitiveItems {
+			if f.sensitiveItems && !historical {
+				return fmt.Errorf("config field %q: array items cannot be secrets", f.Name)
 			}
-			names = append(names, f.Name)
 			key := f.Name
 			if len(parents) > 0 {
 				encoded, _ := json.Marshal(path)
@@ -521,10 +525,25 @@ func (s *ConfigSchema) indexSecrets(parents []string, fields []*ConfigField) err
 			} else if strings.HasPrefix(strings.ToLower(key), nestedPrefix) {
 				return fmt.Errorf("config field %q: reserved secret key", key)
 			}
-			s.secrets = append(s.secrets, secretField{parents: append([]string(nil), parents...), name: f.Name, key: key})
+			field := secretField{parents: append([]string(nil), parents...), name: f.Name, key: key}
+			if f.sensitiveItems {
+				s.ambiguous = append(s.ambiguous, field)
+				continue
+			}
+			for _, other := range siblings {
+				if strings.EqualFold(other.name, f.Name) {
+					if !historical {
+						return fmt.Errorf("secret fields %q and %q differ only in case", other.name, f.Name)
+					}
+					s.ambiguous = append(s.ambiguous, other, field)
+					break
+				}
+			}
+			siblings = append(siblings, field)
+			s.secrets = append(s.secrets, field)
 		} else if len(f.Properties) > 0 {
 			before := len(s.secrets)
-			if err := s.indexSecrets(path, f.Properties); err != nil {
+			if err := s.indexSecrets(path, f.Properties, historical); err != nil {
 				return err
 			}
 			if before != len(s.secrets) && f.Default != nil {
@@ -550,6 +569,20 @@ func (f secretField) parent(values map[string]any, create bool) map[string]any {
 		values = child
 	}
 	return values
+}
+
+// Drop only empty ancestor objects on the way out. Unrelated settings,
+// including siblings waiting for their own secret import, stay intact.
+func (f secretField) removeEmptyPath(values map[string]any) {
+	for {
+		obj := f.parent(values, false)
+		delete(obj, f.name)
+		if len(obj) > 0 || len(f.parents) == 0 {
+			return
+		}
+		last := len(f.parents) - 1
+		f.name, f.parents = f.parents[last], f.parents[:last]
+	}
 }
 
 func (s *ConfigSchema) SecretFields() map[string]bool {
@@ -583,6 +616,7 @@ func (s *ConfigSchema) MaskSecrets(values map[string]any) map[string]any {
 // persisted ciphertext.
 type configState struct {
 	mu            sync.RWMutex
+	uncertain     atomic.Bool // refresh from SQL before using this generation again
 	values        map[string]any
 	readErr       error             // incomplete durable snapshot, never a source for writes
 	importSecrets map[string]string // guarded by beginChange until activation or save commits

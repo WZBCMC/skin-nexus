@@ -318,8 +318,8 @@ func (m *Manager) recoverSwaps(ctx context.Context) (map[string]error, error) {
 			return nil, err
 		}
 		if err := m.recoverSwap(ctx, name); err != nil {
-			// Publish in discovery order. Stray journals must not consume
-			// the slots reserved for enabled plugins before discovery.
+			// Publish errors only for enabled or installed names. A stray
+			// journal remains available for inspection and checkPending.
 			blocked[name] = fmt.Errorf("recover plugin: %w", err)
 			slog.Warn("plugin: recovery failed", "plugin", name, "error", err)
 		}
@@ -503,7 +503,13 @@ func (m *Manager) swap(ctx context.Context, source string, j swapIntent, enabled
 	// A replacement can remove the last public copy of a legacy secret,
 	// even if the incoming schema no longer declares it. Complete any
 	// outstanding import before creating a sanitized rollback receipt.
-	if err := m.flushLegacyConfig(ctx, name); err != nil {
+	adopt := info.Config
+	if snapshot != nil {
+		// Rollback will read its public receipt instead of the SQL row.
+		// It cannot adopt an otherwise unclassified configuration.
+		adopt = nil
+	}
+	if err := m.flushLegacyConfig(ctx, name, adopt); err != nil {
 		return err
 	}
 	if enabled {
@@ -598,13 +604,13 @@ func (m *Manager) swap(ctx context.Context, source string, j swapIntent, enabled
 	}
 	if err := load(incoming, false); err != nil {
 		if errors.Is(err, errSwapUncertain) {
-			m.replaceInstance(name, failedInstance(name, err))
+			m.publishFailure(name, failedInstance(name, err), enabled)
 			return err
 		}
 		failure := fmt.Errorf("plugin activation failed: %w", err)
 		if err := restoreTrees(); err != nil {
 			failure = errors.Join(failure, err)
-			m.replaceInstance(name, failedInstance(name, failure))
+			m.publishFailure(name, failedInstance(name, failure), enabled)
 			return failure
 		}
 		if j.Previous != nil {
@@ -615,7 +621,7 @@ func (m *Manager) swap(ctx context.Context, source string, j swapIntent, enabled
 			}
 		}
 		if enabled || j.Previous != nil {
-			m.replaceInstance(name, failedInstance(name, failure))
+			m.publishFailure(name, failedInstance(name, failure), enabled)
 		}
 		return errors.Join(failure, m.clearPending(j))
 	}

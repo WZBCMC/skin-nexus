@@ -37,6 +37,9 @@ func (m *Manager) CheckGuard(ctx context.Context, kind string, p EventPayload) e
 	if m.guardsBypassed(ctx) {
 		return nil
 	}
+	if m.discoveryBlocked.Load() {
+		return &GuardError{Message: "guard discovery incomplete", Code: "plugin.guard_unavailable"}
+	}
 	p.Kind = kind
 	type target struct {
 		plugin     string

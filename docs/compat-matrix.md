@@ -123,13 +123,13 @@ JWT access token 实测形状：`aud="2"（shared_client_id）、sub=uid、scope
   结果缓存 10 分钟（失败 1 分钟后重试），上游失败明确报 502 并在页上写「暂时读不到」——
   `SL0` 是一个真实结论（未接入联合黑名单），拿它当兜底会冤枉站长。
 
-**角色改名 / 玩家自删的 hub 通告**
+**角色名额、改名和退役通告**
 
 - legacy：核心事件 `PlayerProfileUpdated`、`PlayerWillBeDeleted` 各发一次 `PUT /profile/{uuid}`、
   `DELETE /profile/{uuid}`（bootstrap.php:97-119），失败只写日志；插件与核心都没有任何定时对账。
-- SkinNexus：同样三条腿（建 / 改名 / 删）都由 `account.Service` 通告，覆盖玩家自服务、
-  管理面板直连存储、以及插件经账号桥发起的改名；uuid 不重算（改名零漂移铁律）。失败写审计
-  `union_sync_{create,rename,delete}_failed`，面板「同步角色数据」可手动收敛。
+- 玩家自助和插件账号桥通过 `account.Service` 建角、改名及删角。建角在同一事务内锁定用户，按用户上限（未设置时用站点默认值）核对当前数量，再写入角色和映射。
+- 自助、插件和管理端改名都沿用锁定的 UUID。并发重映射若先提交，改名响应和 Union 通告均使用重映射后的 UUID，改名本身不重算 UUID。单独删角、自助销号和管理员删号都在提交后按实际删除的映射发送退役通知。
+- Union 开启时异步尽力投递，队列拒收或请求失败时记录 `union_sync_{create,rename,delete}_failed` 审计，不回滚本地操作。没有定时重试。面板「同步角色数据」可推送当前名册，退役失败还需核对 hub 上的旧记录。
 
 **联盟自助诊断（管理面板）**
 

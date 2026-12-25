@@ -12,16 +12,6 @@ import (
 	"skin-nexus/server/internal/ygg"
 )
 
-func (s *Service) playerLimit(n int) int {
-	if n > 0 {
-		return n
-	}
-	if s.MaxChars > 0 {
-		return s.MaxChars
-	}
-	return 3
-}
-
 func (s *Service) ownershipError() *Error {
 	return errf(CodeNotFound, "player not found", nil)
 }
@@ -132,14 +122,10 @@ func (s *Service) CreatePlayer(ctx context.Context, uid int64, name string, meta
 	if err := s.Store.ValidatePlayerName(ctx, name); err != nil {
 		return PlayerView{}, false, errDomain(CodeInvalidName, err)
 	}
-	account, err := s.Store.AccountSummary(ctx, uid)
-	if err != nil {
-		return PlayerView{}, false, errf(CodeInternal, "could not read the player", err)
+	pid, uuid, err := s.Store.CreatePlayerWithLimit(ctx, uid, name, s.MaxChars)
+	if errors.Is(err, store.ErrPlayerLimit) {
+		return PlayerView{}, false, errf(CodeLimit, "player limit reached", err)
 	}
-	if account.PlayerCount >= s.playerLimit(account.PlayerLimit) {
-		return PlayerView{}, false, errf(CodeLimit, "player limit reached", nil)
-	}
-	pid, uuid, err := s.Store.CreatePlayer(ctx, uid, name)
 	if err != nil {
 		if p, qerr := s.Store.PlayerByName(ctx, name); qerr == nil && p.UID == uid {
 			return s.view(s.playerRow(ctx, p)), false, nil
@@ -183,7 +169,8 @@ func (s *Service) RenamePlayer(ctx context.Context, uid, pid int64, name string,
 	}); ge != nil {
 		return PlayerView{}, false, ge
 	}
-	if err := s.Store.RenameOwnedPlayer(ctx, pid, uid, name); err != nil {
+	rename, err := s.Store.RenameOwnedPlayerReturningProfile(ctx, pid, uid, name)
+	if err != nil {
 		if errors.Is(err, store.ErrDuplicate) {
 			return PlayerView{}, false, errf(CodeNameTaken, "player name already taken", err)
 		}
@@ -193,21 +180,18 @@ func (s *Service) RenamePlayer(ctx context.Context, uid, pid int64, name string,
 		return PlayerView{}, false, errf(CodeInternal, "could not rename the player", err)
 	}
 	s.audit(ctx, uid, meta, "player_rename_self", "plugin_player_rename", map[string]any{
-		"pid": pid, "name": name, "oldName": p.Name,
+		"pid": pid, "name": name, "oldName": rename.PreviousName,
 	})
 	if s.EmitEvent != nil {
 		s.EmitEvent(ctx, "player.renamed", plugin.EventPayload{
 			UserID: uid, PlayerID: pid, PlayerName: name, IP: meta.IP,
-			Data: map[string]any{"oldName": p.Name},
+			Data: map[string]any{"oldName": rename.PreviousName},
 		})
 	}
-	// The hub keyed this profile by its uuid, and that uuid did not move
-	// (iron rule 2), so the rename travels as an update on the same record.
-	if s.UnionRename != nil {
-		s.UnionRename(ctx, p.UUID, name)
+	if s.UnionRename != nil && rename.Player.UUID != "" {
+		s.UnionRename(ctx, rename.Player.UUID, rename.Player.Name)
 	}
-	v, e := s.PlayerView(ctx, uid, pid)
-	return v, true, e
+	return s.view(s.playerRow(ctx, rename.Player)), true, nil
 }
 
 func (s *Service) DeletePlayer(ctx context.Context, uid, pid int64, meta CallMeta) *Error {
@@ -280,7 +264,7 @@ func (s *Service) Account(ctx context.Context, uid int64) (AccountView, *Error) 
 	}
 	return AccountView{
 		ID: u.ID, Nickname: u.Nickname, Permission: u.Permission,
-		PlayerLimit: s.playerLimit(u.PlayerLimit), PlayerCount: u.PlayerCount,
+		PlayerLimit: store.EffectivePlayerLimit(u.PlayerLimit, s.MaxChars), PlayerCount: u.PlayerCount,
 		AvatarURL: avatar, StorageBytes: s.storageBytes(ctx, uid),
 	}, nil
 }

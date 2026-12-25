@@ -264,6 +264,39 @@ func (b *Backend) SyncProfileRename(ctx context.Context, uuid, name string) {
 	})
 }
 
+// SyncDeletedAccount submits one post-commit batch for both deletion paths.
+// One account needs only one queue slot. Each mapping has its own timeout.
+func (b *Backend) SyncDeletedAccount(uid int64, players [][2]string) {
+	unionOut := b.union.Load()
+	if len(players) == 0 || !unionOut.Enabled() {
+		return
+	}
+	if !b.UnionTasks.TryGo(func(parent context.Context) {
+		for _, p := range players {
+			if parent.Err() != nil {
+				slog.Warn("union sync delete interrupted", "uid", uid)
+				return
+			}
+			uuid, name := p[0], p[1]
+			ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+			err := unionOut.SyncProfileDelete(ctx, uuid)
+			cancel()
+			if err != nil {
+				audit, finish := context.WithTimeout(parent, 2*time.Second)
+				b.Store.InsertAudit(audit, 0, "union_sync_delete_failed",
+					map[string]interface{}{"uid": uid, "uuid": uuid, "name": name, "error": err.Error()})
+				finish()
+				slog.Warn("union sync delete failed", "uid", uid, "uuid", uuid, "name", name, "error", err)
+			}
+		}
+	}) {
+		slog.Warn("union sync delete queue unavailable", "uid", uid, "profiles", len(players))
+		audit, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		b.Store.InsertAudit(audit, 0, "union_sync_delete_failed", map[string]any{"uid": uid, "error": "union sync queue unavailable"})
+	}
+}
+
 // SyncProfileDelete retires a profile the hub is still publishing for us.
 func (b *Backend) SyncProfileDelete(ctx context.Context, uuid, name string) {
 	out := b.union.Load()

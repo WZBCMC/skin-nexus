@@ -120,7 +120,7 @@ Full feature list: [docs site](https://docs.skin.yimingzhanshen.cn/). Under the 
 | Integrate a launcher | [docs.skin.yimingzhanshen.cn/launcher-api](https://docs.skin.yimingzhanshen.cn/launcher-api) |
 | Browse the knowledge handbook | [docs.skin.yimingzhanshen.cn/handbook](https://docs.skin.yimingzhanshen.cn/handbook/) |
 
-**Status** · The v0.7.0 backend blocks writes after incomplete plugin secret reads, continues loading plugins when staging cleanup fails, and restores guard policies even when a plugin directory is missing ([change history](docs/CHANGELOG.md)).
+**Status** · The v0.7.0 backend protects committed plugin guards during recovery, preserves legacy credentials across upgrades, enforces player limits in the creation transaction and uses committed profile identities for Union notifications ([change history](docs/CHANGELOG.md)).
 
 ## Compatibility promise
 

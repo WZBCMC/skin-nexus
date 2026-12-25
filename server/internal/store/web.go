@@ -156,9 +156,8 @@ func (m *Mysql) UserPasswordAlgo(ctx context.Context, uid int64) (string, error)
 	return algo, err
 }
 
-// UserPlayerLimit returns the per-user character limit. Enforced on create:
-// internal/account CreatePlayer compares the current count against this value
-// and answers player.limit when it would be exceeded.
+// UserPlayerLimit returns the per-user character limit for display. Creation
+// checks the current limit again under the user lock.
 func (m *Mysql) UserPlayerLimit(ctx context.Context, uid int64) (int, error) {
 	var n int
 	err := m.db.QueryRowContext(ctx,
@@ -850,29 +849,59 @@ func (m *Mysql) AuditActions(ctx context.Context) ([]string, error) {
 
 // ---- players ----
 
-// CreatePlayer adds a character. Generates a UUID per the legacy v3 rule
+var ErrPlayerLimit = errors.New("store: player limit reached")
+
+// EffectivePlayerLimit is shared by account projections and admission.
+func EffectivePlayerLimit(user, site int) int {
+	if user > 0 {
+		return user
+	}
+	if site > 0 {
+		return site
+	}
+	return 3
+}
+
+// CreatePlayer uses the default site limit for accounts without an override.
+func (m *Mysql) CreatePlayer(ctx context.Context, uid int64, name string) (int64, string, error) {
+	return m.CreatePlayerWithLimit(ctx, uid, name, 0)
+}
+
+// CreatePlayerWithLimit adds a character. Generates a UUID per the legacy v3 rule
 // (hex2bin(md5("OfflinePlayer:"+name)), byte6 |= 0x30, byte8 |= 0x80) and
 // records it in uuid_map so renames never recompute it.
-func (m *Mysql) CreatePlayer(ctx context.Context, uid int64, name string) (int64, string, error) {
+func (m *Mysql) CreatePlayerWithLimit(ctx context.Context, uid int64, name string, fallback int) (int64, string, error) {
 	uuid := OfflineUUID(name)
-	tx, err := m.db.BeginTx(ctx, nil)
+	var pid int64
+	err := m.identityTx(ctx, func(tx *dbx.Tx) error {
+		// Count in a separate statement after the user lock has been
+		// acquired. A subquery in the locking SELECT can see an older
+		// snapshot taken before waiting for the previous creator.
+		var limit, count int
+		err := tx.QueryRowContext(ctx, "SELECT player_limit FROM users WHERE id=?"+tx.Engine().LockSQL(), uid).Scan(&limit)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM players WHERE uid=?", uid).Scan(&count); err != nil {
+			return err
+		}
+		if count >= EffectivePlayerLimit(limit, fallback) {
+			return ErrPlayerLimit
+		}
+		pid, err = tx.InsertReturningID(ctx, `INSERT INTO players (uid, name) VALUES (?,?)`, uid, name)
+		if err != nil {
+			return wrapPlayerCollision(err)
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO uuid_map (name, uuid, player_id) VALUES (?,?,?)`, name, uuid, pid)
+		return wrapPlayerCollision(err)
+	})
 	if err != nil {
 		return 0, "", err
 	}
-	defer tx.Rollback()
-
-	if err := lockUser(ctx, tx, uid); err != nil {
-		return 0, "", err
-	}
-	pid, err := tx.InsertReturningID(ctx, `INSERT INTO players (uid, name) VALUES (?,?)`, uid, name)
-	if err != nil {
-		return 0, "", wrapPlayerCollision(err)
-	}
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO uuid_map (name, uuid, player_id) VALUES (?,?,?)`, name, uuid, pid); err != nil {
-		return 0, "", wrapPlayerCollision(err)
-	}
-	return pid, uuid, tx.Commit()
+	return pid, uuid, nil
 }
 
 // wrapPlayerCollision maps a players.name OR uuid_map unique-key collision onto

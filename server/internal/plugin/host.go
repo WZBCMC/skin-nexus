@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -119,13 +118,16 @@ type instance struct {
 	cleanupPending bool          // SQL committed, filesystem receipt still pending
 	jobSem         chan struct{} // one job step at a time per plugin
 
-	guardPolicies map[string]bool // immutable after publication, cleared on explicit disable
+	guardPolicies map[string]bool // committed scope only, cleared on explicit disable
 }
 
 // Manager scans a plugin directory, owns per-plugin runtimes and dispatches
 // hooks. It implements the frozen Host interface.
 type Manager struct {
 	cfg RuntimeConfig
+
+	loadMu           sync.Mutex
+	discoveryBlocked atomic.Bool // no authoritative inventory of enabled guards
 
 	mu          sync.RWMutex
 	instances   map[string]*instance
@@ -257,6 +259,11 @@ func optionKey(name string) string { return "plugin_enabled:" + name }
 // error so fresh deployments boot cleanly. Script execution happens outside
 // Manager.mu so one slow entrypoint cannot block List/Handler.
 func (m *Manager) Load(dir string) error {
+	m.loadMu.Lock()
+	defer m.loadMu.Unlock()
+	// The server can continue serving diagnostics on a failed boot. Never
+	// interpret an incomplete enabled list as an empty guard registry.
+	m.discoveryBlocked.Store(true)
 	m.mu.Lock()
 	if err := m.ctx.Err(); err != nil {
 		m.mu.Unlock()
@@ -277,15 +284,20 @@ func (m *Manager) Load(dir string) error {
 	// Discover enabled names independently of the filesystem. Visit them
 	// first so stray directories cannot consume their registry slots.
 	var names []string
+	enabledNames := make(map[string]bool)
 	if st := m.platformStore(); st != nil {
 		enabled, err := st.ListEnabledPlugins(m.ctx)
 		if err != nil {
-			syncErr = errors.Join(syncErr, fmt.Errorf("list enabled plugins: %w", err))
+			return errors.Join(syncErr, fmt.Errorf("list enabled plugins: %w", err))
 		}
 		for _, name := range enabled {
-			if nameRe.MatchString(name) {
+			if nameRe.MatchString(name) && !enabledNames[name] {
+				enabledNames[name] = true
 				names = append(names, name)
 			}
+		}
+		if len(names) > maxPlugins {
+			return errors.Join(syncErr, fmt.Errorf("enabled plugins exceed limit (%d)", maxPlugins))
 		}
 		sort.Strings(names)
 	}
@@ -298,7 +310,8 @@ func (m *Manager) Load(dir string) error {
 			names = append(names, e.Name())
 		}
 	}
-	names = append(names, slices.Sorted(maps.Keys(blocked))...)
+	// recoverSwaps logs every failure. A journal alone is not an
+	// installation. checkPending still protects that name from mutation.
 	seen := make(map[string]bool)
 	for _, name := range names {
 		if seen[name] {
@@ -321,14 +334,18 @@ func (m *Manager) Load(dir string) error {
 				return
 			}
 			defer release()
+			enabled := enabledNames[name]
+			delete(enabledNames, name)
 			if recoveryErr := blocked[name]; recoveryErr != nil {
-				m.replaceInstance(name, failedInstance(name, recoveryErr))
+				m.publishFailure(name, failedInstance(name, recoveryErr), enabled)
 				return
 			}
 			// A broken plugin is reported in List and does not stop discovery.
 			inst, loadErr := m.loadOne(m.ctx, name, nil, nil)
 			if loadErr == nil {
-				enabled, err := m.readEnabledOption(m.ctx, name)
+				if !enabled {
+					enabled, err = m.readEnabledOption(m.ctx, name)
+				}
 				if err != nil {
 					loadErr = fmt.Errorf("read plugin enablement: %w", err)
 				} else {
@@ -339,7 +356,11 @@ func (m *Manager) Load(dir string) error {
 				inst.enabled, inst.loadFailed = false, true
 				inst.state, inst.health, inst.lastErr = "error", "error", loadErr.Error()
 				m.audit(m.ctx, "plugin_load_failed", map[string]any{"plugin": name, "version": inst.info.Version, "error": loadErr.Error()})
-				if errors.Is(loadErr, errSwapUncertain) {
+				// Resolve against the pre-failure row, before reconciliation
+				// can create a repair form for a first-time discovery.
+				uncertain := errors.Is(loadErr, errSwapUncertain)
+				inst.guardPolicies = m.failurePolicies(name, inst.guardPolicies, enabled, uncertain)
+				if uncertain {
 					syncErr = errors.Join(syncErr, loadErr)
 				} else if err := m.syncInstance(m.ctx, inst); err != nil {
 					syncErr = errors.Join(syncErr, fmt.Errorf("reconcile %s: %w", name, err))
@@ -348,6 +369,10 @@ func (m *Manager) Load(dir string) error {
 			m.replaceInstance(name, inst)
 		}()
 	}
+	if len(enabledNames) != 0 {
+		return errors.Join(syncErr, errors.New("incomplete discovery of enabled plugins"))
+	}
+	m.discoveryBlocked.Store(false)
 	return syncErr
 }
 
@@ -393,8 +418,9 @@ func (m *Manager) prepareInstance(ctx context.Context, name string, info Info, o
 		if meta, ok, err := st.GetPluginMeta(ctx, name); err != nil {
 			return inst, err
 		} else if ok {
-			if origin == nil && meta.Checksum == "" && meta.Trust == "" && meta.Signer == "" && len(meta.Config) > 0 {
-				if err := m.flushStoredConfig(ctx, name, meta, info.Config); err != nil {
+			inst.guardPolicies = committedPolicies(name, meta.Manifest)
+			if origin == nil && meta.Checksum == "" && meta.Trust == "" && meta.Signer == "" {
+				if err := m.flushStoredConfig(ctx, name, meta, info.Config, false); err != nil {
 					return inst, err
 				}
 			}
@@ -486,7 +512,6 @@ func (m *Manager) startInstance(ctx context.Context, inst *instance) error {
 		}
 	}
 	inst.rt, inst.jobRt = rt, jobRt
-	inst.guardPolicies = rt.guardPolicies()
 	inst.enabled = true
 	inst.state = "loaded"
 	inst.health = "ok"
@@ -517,16 +542,33 @@ func (m *Manager) persistMeta(ctx context.Context, current *instance) error {
 	if st == nil || inst.info.Name == "" {
 		return nil
 	}
+	if inst.config != nil && inst.config.uncertain.Load() {
+		return st.UpdatePluginState(ctx, inst.info.Name, inst.state, inst.lastErr)
+	}
 	// Never rebuild a stored row from a failed startup's empty defaults.
 	// On first discovery we still need a row for the config repair form.
 	if inst.loadFailed {
+		// Without a validated manifest there is no repair form. Do not
+		// create a synthetic manifest that could hide an older declaration.
+		if inst.info.Version == "" {
+			return st.UpdatePluginState(ctx, inst.info.Name, inst.state, inst.lastErr)
+		}
 		if _, ok, err := st.GetPluginMeta(ctx, inst.info.Name); err != nil {
 			return err
 		} else if ok {
 			return st.UpdatePluginState(ctx, inst.info.Name, inst.state, inst.lastErr)
 		}
 	}
-	manifest, err := json.Marshal(storedManifest{Manifest: inst.info.Manifest, GuardPolicies: inst.guardPolicies})
+	var policies map[string]bool
+	if inst.enabled && inst.rt != nil {
+		policies = inst.rt.guardPolicies()
+	} else if inst.loadFailed {
+		// Only reached for a missing row. Persist the recovered scope so
+		// this repair form cannot make an uncommitted permission list
+		// look authoritative on the next boot.
+		policies = inst.guardPolicies
+	}
+	manifest, err := json.Marshal(storedManifest{Manifest: inst.info.Manifest, GuardPolicies: policies})
 	if err != nil {
 		return err
 	}
@@ -922,7 +964,7 @@ func (m *Manager) changeFailed(ctx context.Context, inst *instance, health strin
 	if errors.Is(err, errSwapUncertain) {
 		// Keep SQL (including enabled state and queue) untouched. Discovery
 		// can reconstruct the committed generation once the store is back.
-		m.replaceInstance(inst.info.Name, failedInstance(inst.info.Name, err))
+		m.publishFailure(inst.info.Name, failedInstance(inst.info.Name, err), inst.enabled)
 		return err
 	}
 	msg := err.Error()
@@ -962,8 +1004,12 @@ func (m *Manager) reserveInstance(name string) (func(), error) {
 }
 
 func (m *Manager) replaceInstance(name string, next *instance) {
-	if next.loadFailed {
-		next.guardPolicies = m.failurePolicies(name, next)
+	// Candidate registrations are visible only after the activation
+	// decision (including the persisted manifest) has been confirmed.
+	if next.enabled && next.rt != nil {
+		next.guardPolicies = next.rt.guardPolicies()
+	} else if !next.loadFailed {
+		next.guardPolicies = nil
 	}
 	m.mu.Lock()
 	old := m.instances[name]

@@ -4,11 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"skin-nexus/server/internal/dbx"
-	"skin-nexus/server/internal/dialect"
 	"strconv"
 	"strings"
 	"time"
+
+	"skin-nexus/server/internal/dbx"
+	"skin-nexus/server/internal/dialect"
+	"skin-nexus/server/internal/ygg"
 )
 
 // Admin player management (B3 管理面板对齐, 2026-10-24): list / rename /
@@ -87,34 +89,59 @@ func (m *Mysql) AdminPlayers(ctx context.Context, q string, uidFilter int64, pag
 // (its PK) follows, keeping the identity stable across renames. A name
 // collision on either table → ErrDuplicate (rolled back as one tx).
 func (m *Mysql) AdminRenamePlayer(ctx context.Context, pid int64, newName string) error {
-	return m.renamePlayer(ctx, pid, 0, newName)
+	_, err := m.renamePlayer(ctx, pid, 0, newName)
+	return err
 }
 
 // RenameOwnedPlayer serializes with account deletion and rechecks the owner
 // seen by the caller before guards or validation ran.
 func (m *Mysql) RenameOwnedPlayer(ctx context.Context, pid, uid int64, newName string) error {
+	_, err := m.RenameOwnedPlayerReturningProfile(ctx, pid, uid, newName)
+	return err
+}
+
+var ErrPlayerUUIDDrift = errors.New("store: UUID changed during rename")
+
+type PlayerRename struct {
+	PreviousName string
+	Player       ygg.Player
+}
+
+// RenameOwnedPlayerReturningProfile returns one committed snapshot for the
+// response, audit and Union. A guard may have run before a concurrent remap.
+func (m *Mysql) RenameOwnedPlayerReturningProfile(ctx context.Context, pid, uid int64, newName string) (PlayerRename, error) {
 	if uid <= 0 {
-		return ErrNotFound
+		return PlayerRename{}, ErrNotFound
 	}
 	return m.renamePlayer(ctx, pid, uid, newName)
 }
 
-func (m *Mysql) renamePlayer(ctx context.Context, pid, owner int64, newName string) error {
-	tx, err := m.db.BeginTx(ctx, nil)
+func (m *Mysql) renamePlayer(ctx context.Context, pid, owner int64, newName string) (PlayerRename, error) {
+	var result PlayerRename
+	err := m.identityTx(ctx, func(tx *dbx.Tx) error {
+		return m.renamePlayerTx(ctx, tx, pid, owner, newName, &result)
+	})
 	if err != nil {
-		return err
+		return PlayerRename{}, err
 	}
-	defer tx.Rollback()
+	return result, nil
+}
+
+func (m *Mysql) renamePlayerTx(ctx context.Context, tx *dbx.Tx, pid, owner int64, newName string, result *PlayerRename) error {
 	if owner != 0 {
 		if err := lockUser(ctx, tx, owner); err != nil {
 			return err
 		}
 	}
 	var uid int64
-	err = tx.QueryRowContext(ctx, "SELECT uid FROM players WHERE id=?"+tx.Engine().LockSQL(), pid).Scan(&uid)
+	err := tx.QueryRowContext(ctx, "SELECT uid,name FROM players WHERE id=?"+tx.Engine().LockSQL(), pid).Scan(&uid, &result.PreviousName)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && owner != 0 && uid != owner {
 		return ErrNotFound
 	}
+	if err != nil {
+		return err
+	}
+	mappings, err := lockPlayerMappings(ctx, tx, []int64{pid})
 	if err != nil {
 		return err
 	}
@@ -152,7 +179,20 @@ func (m *Mysql) renamePlayer(ctx context.Context, pid, owner int64, newName stri
 		now, pid, now, now); err != nil {
 		return err
 	}
-	return tx.Commit()
+	result.Player, err = scanPlayerRow(tx.QueryRowContext(ctx, playerSelect+" WHERE p.id=?", pid))
+	if err != nil {
+		return err
+	}
+	// Check zero drift while the locks are held. A later remap cannot
+	// invalidate an already committed rename or change its notification.
+	var uuid string
+	if len(mappings) > 0 {
+		uuid = mappings[0].uuid
+	}
+	if result.Player.UUID != uuid {
+		return ErrPlayerUUIDDrift
+	}
+	return nil
 }
 
 // AllProfileUUIDs returns every (uuid, name) pair for the union roster push

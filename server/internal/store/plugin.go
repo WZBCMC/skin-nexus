@@ -179,7 +179,14 @@ func (m *Mysql) UpdatePluginState(ctx context.Context, name, state, lastErr stri
 
 func (m *Mysql) GetPluginConfig(ctx context.Context, name string) ([]byte, error) {
 	var cfg sql.NullString
-	err := m.db.Statements(ctx).QueryRowContext(ctx, `SELECT config FROM plugin_meta WHERE name = ?`, name).Scan(&cfg)
+	stmt := m.db.Statements(ctx)
+	query := "SELECT config FROM plugin_meta WHERE name = ?"
+	if stmt != m.db {
+		// An acknowledgement can be lost while the server is still
+		// committing. Settle that write before reading its secret rows.
+		query += m.Engine().LockSQL()
+	}
+	err := stmt.QueryRowContext(ctx, query, name).Scan(&cfg)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -193,9 +200,30 @@ func (m *Mysql) GetPluginConfig(ctx context.Context, name string) ([]byte, error
 }
 
 func (m *Mysql) SetPluginConfig(ctx context.Context, name string, config []byte) error {
-	_, err := m.db.Statements(ctx).ExecContext(ctx,
+	stmt := m.db.Statements(ctx)
+	res, err := stmt.ExecContext(ctx,
 		`UPDATE plugin_meta SET config=?, updated_at=? WHERE name=?`,
 		nullableBytes(config), m.now().UTC(), name)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 1 {
+		return err
+	}
+	// The primary key permits at most one match. MySQL can report zero
+	// changed rows for an identical write within the same clock tick.
+	if n != 0 {
+		return errors.New("store: unexpected plugin configuration row count")
+	}
+	if m.Engine() != dialect.MySQL {
+		return ErrNotFound
+	}
+	var one int
+	err = stmt.QueryRowContext(ctx, "SELECT 1 FROM plugin_meta WHERE name=?"+m.Engine().LockSQL(), name).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
 	return err
 }
 
