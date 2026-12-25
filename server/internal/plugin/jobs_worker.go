@@ -40,6 +40,15 @@ func (m *Manager) runOneJob(worker string) {
 	if m.cfg.Jobs == nil || m.accountService() == nil {
 		return
 	}
+	// The account adapter may be present before its outbound callbacks.
+	// A closed channel publishes the entire boot sequence to both workers.
+	if ready := m.cfg.JobsReady; ready != nil {
+		select {
+		case <-ready:
+		default:
+			return
+		}
+	}
 	// Stop taking leases on shutdown. Let an already claimed step record
 	// its result with time left on its 90s lease.
 	if m.ctx.Err() != nil {
@@ -56,7 +65,7 @@ func (m *Manager) runOneJob(worker string) {
 	m.mu.RLock()
 	var rt *runtime
 	var sem chan struct{}
-	if inst := m.instances[j.Plugin]; inst != nil && inst.enabled {
+	if inst := m.instances[j.Plugin]; inst != nil && inst.enabled && m.changing[j.Plugin] == nil {
 		rt, sem = inst.jobRt, inst.jobSem
 	}
 	m.mu.RUnlock()
@@ -67,6 +76,14 @@ func (m *Manager) runClaimedJob(ctx context.Context, worker string, j *jobs.Job,
 	// A step may requeue after a concurrent change has parked its jobs.
 	park := rt == nil
 	defer func() { m.parkUnavailable(j.Plugin, j.Handler, park) }()
+	// Keep the step slot until the cursor/result is durable. Release it
+	// before parkUnavailable, which may wait for the change owner.
+	var entered bool
+	defer func() {
+		if entered {
+			<-sem
+		}
+	}()
 	// Finalization outlives forced JS interruption, with its own short
 	// deadline. Every transition checks both state and lease owner.
 	var stepErr error
@@ -111,8 +128,11 @@ func (m *Manager) runClaimedJob(ctx context.Context, worker string, j *jobs.Job,
 	// shared, so serialize steps per instance instead of racing rt.jobUser.
 	select {
 	case sem <- struct{}{}:
-		defer func() { <-sem }()
+		entered = true
 	default:
+		return
+	}
+	if rt.paused.Load() {
 		return
 	}
 	state, err := m.cfg.Jobs.Get(ctx, j.ID)

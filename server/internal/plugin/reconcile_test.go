@@ -365,7 +365,8 @@ func TestPausedJobWaitsForAccount(t *testing.T) {
 	if err := q.Create(ctx, jobs.Job{ID: "delayed", Plugin: "probe", Handler: "watch", OwnerUID: 1, State: "paused", Payload: []byte("{}"), MaxAttempts: 1}); err != nil {
 		t.Fatal(err)
 	}
-	m := NewHost(RuntimeConfig{Dir: root, Jobs: q, Store: st})
+	ready := make(chan struct{})
+	m := NewHost(RuntimeConfig{Dir: root, Jobs: q, Store: st, JobsReady: ready})
 	defer m.Close()
 	if err := m.Load(root); err != nil {
 		t.Fatal(err)
@@ -376,6 +377,11 @@ func TestPausedJobWaitsForAccount(t *testing.T) {
 		t.Fatalf("premature claim: %+v %v", j, err)
 	}
 	m.SetAccountService(&fakeAccount{})
+	m.runOneJob("before-union")
+	if j, err := q.Get(ctx, "delayed"); err != nil || j.State != "queued" || !j.StartedAt.IsZero() {
+		t.Fatalf("claimed before wiring finished: %+v %v", j, err)
+	}
+	close(ready)
 	m.runOneJob("ready")
 	if j, err := q.Get(ctx, "delayed"); err != nil || j.State != "done" || j.Attempts != 0 || j.LastError != "" {
 		t.Fatalf("restored job: %+v %v", j, err)

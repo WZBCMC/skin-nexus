@@ -10,6 +10,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dop251/goja"
@@ -71,11 +72,14 @@ type routeEntry struct {
 }
 
 // runtime owns a single plugin's goja VM and its registrations. goja is not
-// goroutine-safe, so every VM interaction happens under mu.
+// goroutine-safe. busy serializes VM access, while mu protects only short
+// status updates. Reporting a failed admission must never wait on JS again.
 type runtime struct {
-	info Info
-	vm   *goja.Runtime
-	mu   sync.Mutex
+	info   Info
+	vm     *goja.Runtime
+	mu     sync.Mutex
+	busy   chan struct{}
+	paused atomic.Bool
 
 	guardVM *runtime // owned by the request VM, never shared with a route or job
 	hooks   hookSet
@@ -124,6 +128,7 @@ func newRuntime(ctx context.Context, info Info, t timeouts, logSink func(string)
 		return nil, fmt.Errorf("read entrypoint: %w", err)
 	}
 	rt := &runtime{info: info, vm: goja.New(), defaults: t, logSink: logSink, config: cfg, store: store, hostInfo: hostInfo, account: account, jobStore: jobStore, jobHandlers: map[string]jobReg{}}
+	rt.busy = make(chan struct{}, 1)
 	if info.hasPermission(PermNetHTTP) && info.Net != nil && info.Net.HTTP != nil {
 		h := info.Net.HTTP
 		timeout := time.Duration(h.TimeoutMS) * time.Millisecond
@@ -457,21 +462,35 @@ func (rt *runtime) filter(ctx context.Context, d time.Duration, run func() (goja
 }
 
 func (rt *runtime) withContextTimeout(ctx context.Context, d time.Duration, run func() (goja.Value, error)) (goja.Value, error) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if rt.vm == nil {
+	if rt.paused.Load() {
 		return nil, errRuntimeClosed
 	}
+	exec, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	select {
+	case rt.busy <- struct{}{}:
+		defer func() { <-rt.busy }()
+	case <-exec.Done():
+		return nil, errTimeout
+	}
+	// A route may have captured this runtime before retirement began.
+	if rt.paused.Load() || rt.vm == nil {
+		return nil, errRuntimeClosed
+	}
+	if exec.Err() != nil {
+		return nil, errTimeout
+	}
+	rt.mu.Lock()
 	rt.calls++
+	rt.mu.Unlock()
 	vm := rt.vm
 	// All native bridges, including JS getters invoked during conversion,
 	// use the same deadline and transaction values as the interrupt.
-	exec, cancel := context.WithTimeout(ctx, d)
 	rt.executionCtx = exec
-	defer func() { rt.executionCtx = nil; cancel() }()
+	defer func() { rt.executionCtx = nil }()
 	interrupted := make(chan struct{})
 	stop := context.AfterFunc(exec, func() {
 		vm.Interrupt(errTimeout)
@@ -488,10 +507,12 @@ func (rt *runtime) withContextTimeout(ctx context.Context, d time.Duration, run 
 		err = errTimeout
 	}
 	if err != nil {
+		rt.mu.Lock()
 		rt.errors++
 		if errors.Is(err, errTimeout) {
 			rt.timeouts++
 		}
+		rt.mu.Unlock()
 	}
 	return v, err
 }
@@ -502,7 +523,7 @@ func (rt *runtime) record(err error) {
 		msg = msg[:512]
 	}
 	// withContextTimeout has returned. Publish both fields as one List snapshot
-	// and release the VM lock before calling the host logger.
+	// and release the status lock before calling the host logger.
 	rt.mu.Lock()
 	rt.lastErr = msg
 	rt.logs = appendBounded(rt.logs, "[error] "+msg)
@@ -746,7 +767,9 @@ func (rt *runtime) jsLog(call goja.FunctionCall) goja.Value {
 		parts = append(parts, a.String())
 	}
 	line := strings.Join(parts, " ")
+	rt.mu.Lock()
 	rt.logs = appendBounded(rt.logs, line)
+	rt.mu.Unlock()
 	if rt.logSink != nil {
 		rt.logSink(fmt.Sprintf("plugin %s: %s", rt.info.Name, line))
 	}
@@ -795,11 +818,13 @@ func (rt *runtime) callRoute(ctx context.Context, e routeEntry, req map[string]i
 	return 200, exported
 }
 
-// close releases the VM. Callers must ensure no in-flight calls remain.
+// close rejects late admissions and joins the current call without holding
+// the registry or status lock. A route may still be inside its own guard.
 func (rt *runtime) close() {
-	rt.mu.Lock()
+	rt.paused.Store(true)
+	rt.busy <- struct{}{}
 	rt.vm = nil
-	rt.mu.Unlock()
+	<-rt.busy
 	if rt.guardVM != nil {
 		rt.guardVM.close()
 	}

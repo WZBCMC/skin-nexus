@@ -215,8 +215,7 @@ func (m *Manager) logAccess(r *http.Request, name, method, path string, status i
 }
 
 func lookupRoute(rt *runtime, method, actual string) (routeEntry, map[string]string, bool, bool) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
+	// Route registrations are sealed before publication.
 	var (
 		best      routeEntry
 		bestParam map[string]string

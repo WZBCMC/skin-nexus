@@ -419,6 +419,7 @@ func (m *Mysql) DeletePluginData(ctx context.Context, plugin string) error {
 	}
 	defer tx.Rollback()
 	for _, q := range []string{
+		`DELETE FROM host_jobs WHERE plugin=?`,
 		`DELETE FROM plugin_kv WHERE plugin=?`,
 		`DELETE FROM plugin_docs WHERE plugin=?`,
 		`DELETE FROM plugin_secrets WHERE plugin=?`,
@@ -429,6 +430,9 @@ func (m *Mysql) DeletePluginData(ctx context.Context, plugin string) error {
 		if _, err := tx.ExecContext(ctx, q, plugin); err != nil {
 			return err
 		}
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM options WHERE k IN (?,?)", "plugin_enabled:"+plugin, "plugin_activation:"+plugin); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

@@ -233,7 +233,7 @@ func (rt *runtime) runJobStep(ctx context.Context, j *jobs.Job) (jobStepResult, 
 	}
 	res := jobStepResult{Progress: j.Progress}
 	_, err := rt.withContextTimeout(ctx, timeout, func() (goja.Value, error) {
-		// Identity/context are swapped under rt.mu so a second worker cannot
+		// Identity/context are swapped under exclusive VM admission so a second worker cannot
 		// clobber them while this step's VM is executing.
 		rt.jobID = j.ID
 		rt.jobUser = &SessionIdentity{ID: j.OwnerUID, Permission: 1}

@@ -53,6 +53,7 @@ type RuntimeConfig struct {
 	MarketURL string            // signed static registry URL (empty = market off)
 	UploadMax int64             // admin bundle upload cap (default 64 MiB)
 	Jobs      *jobs.Store       // durable plugin job queue (nil = jobs disabled)
+	JobsReady <-chan struct{}   // close after boot wiring, nil for fully wired standalone hosts
 
 	HookTimeout  time.Duration // default 100ms
 	AuthTimeout  time.Duration // default 50ms
@@ -308,7 +309,9 @@ func (m *Manager) Load(dir string) error {
 				inst.enabled, inst.loadFailed = false, true
 				inst.state, inst.health, inst.lastErr = "error", "error", loadErr.Error()
 				m.audit(m.ctx, "plugin_load_failed", map[string]any{"plugin": e.Name(), "version": inst.info.Version, "error": loadErr.Error()})
-				if err := m.syncInstance(m.ctx, inst); err != nil {
+				if errors.Is(loadErr, errSwapUncertain) {
+					syncErr = errors.Join(syncErr, loadErr)
+				} else if err := m.syncInstance(m.ctx, inst); err != nil {
 					syncErr = errors.Join(syncErr, fmt.Errorf("reconcile %s: %w", e.Name(), err))
 				}
 			}
@@ -465,21 +468,9 @@ func (inst *instance) publicValues() map[string]any {
 	}
 	values := inst.config.all()
 	if inst.configSchema != nil {
-		stripSecrets(values, inst.configSchema.Fields)
+		inst.configSchema.stripSecrets(values)
 	}
 	return values
-}
-
-func stripSecrets(values map[string]any, fields []*ConfigField) {
-	for _, field := range fields {
-		if field.Secret {
-			delete(values, field.Name)
-			continue
-		}
-		if nested, ok := values[field.Name].(map[string]any); ok {
-			stripSecrets(nested, field.Properties)
-		}
-	}
 }
 
 func (m *Manager) persistMeta(ctx context.Context, current *instance) error {
@@ -570,14 +561,83 @@ type activation struct {
 	swap          *swapIntent
 }
 
-// The entrypoint can perform KV/document I/O, including through handles
-// captured by the dedicated guard or step VM. Build every VM inside the
-// same transaction as migrations, job reconciliation and metadata.
+// The change owner is the only writer of runtime pointers. Stop admission
+// on all VMs first, then wait for each independently. In particular, hold
+// neither Manager.mu nor a VM token while waiting for a nested guard.
+func (m *Manager) quiesce(parent context.Context, name string) (func(), error) {
+	m.mu.RLock()
+	old := m.instances[name]
+	m.mu.RUnlock()
+	if old == nil || old.rt == nil {
+		return func() {}, nil
+	}
+	vms := []*runtime{old.rt, old.jobRt, old.rt.guardVM}
+	resume := func() {
+		for _, rt := range vms {
+			if rt != nil {
+				rt.paused.Store(false)
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(m.ctx, cancel)
+	defer stop()
+	for _, rt := range vms {
+		if rt != nil {
+			rt.paused.Store(true)
+		}
+	}
+	for _, rt := range vms {
+		if rt == nil {
+			continue
+		}
+		select {
+		case rt.busy <- struct{}{}:
+			<-rt.busy
+		case <-ctx.Done():
+		}
+		if err := ctx.Err(); err != nil {
+			resume()
+			return nil, err
+		}
+	}
+	if old.jobRt != nil {
+		select {
+		case old.jobSem <- struct{}{}:
+			<-old.jobSem
+		case <-ctx.Done():
+			resume()
+			return nil, ctx.Err()
+		}
+	}
+	return resume, nil
+}
+
 func (m *Manager) activate(parent context.Context, inst *instance, a activation) error {
+	resume, err := m.quiesce(parent, inst.info.Name)
+	if err != nil {
+		return err
+	}
+	err = m.activateCandidate(parent, inst, a)
+	if err != nil && !errors.Is(err, errSwapUncertain) {
+		resume()
+	}
+	return err
+}
+
+// Build every VM inside the same transaction as migrations, job
+// reconciliation and metadata. A unique decision also covers same-version
+// reloads, where comparing the manifest or migration number is insufficient.
+func (m *Manager) activateCandidate(parent context.Context, inst *instance, a activation) error {
 	ctx, cancel := m.workContext(parent, 30*time.Second)
 	defer cancel()
+	decision, err := m.activationDecision(ctx, inst, a.swap)
+	if err != nil {
+		return err
+	}
 	ready := false
-	err := m.withActivation(ctx, func(ctx context.Context) error {
+	err = m.withActivation(ctx, func(ctx context.Context) error {
 		latest, err := m.schemaVersion(ctx, inst.info)
 		if err != nil {
 			return err
@@ -606,24 +666,27 @@ func (m *Manager) activate(parent context.Context, inst *instance, a activation)
 			}
 		}
 		if !a.restore {
-			if err := m.syncState(ctx, inst, a.persistEnable); err != nil {
-				return err
-			}
-			if a.swap != nil && a.swap.Tracked {
-				if err := m.installTxStore().UpdateInstallTx(ctx, a.swap.ID, inst.state, ""); err != nil {
+			if inst.config != nil && inst.config.importSecrets {
+				if err := m.writeSecrets(ctx, inst.info.Name, inst.configSchema, inst.config.all(), nil); err != nil {
 					return err
 				}
 			}
+			if err := m.syncState(ctx, inst, a.persistEnable); err != nil {
+				return err
+			}
+		}
+		if err := m.recordDecision(ctx, decision, inst.state); err != nil {
+			return err
 		}
 		ready = true
 		return nil
 	})
 	// An error after a successful callback can be a lost commit reply.
 	// Never move files back before observing the durable decision.
-	if err != nil && ready && a.swap != nil {
+	if err != nil && ready && decision != nil {
 		check, done := m.workContext(parent, 5*time.Second)
 		defer done()
-		committed, readErr := m.swapCommitted(check, *a.swap)
+		committed, readErr := m.swapCommitted(check, *decision)
 		if readErr != nil {
 			err = errors.Join(errSwapUncertain, err, readErr)
 		} else if committed {
@@ -634,6 +697,11 @@ func (m *Manager) activate(parent context.Context, inst *instance, a activation)
 		closeRuntimes(inst.rt, inst.jobRt)
 		inst.rt, inst.jobRt = nil, nil
 		inst.enabled = false
+		if a.swap == nil && decision != nil && decision.Tracked && !errors.Is(err, errSwapUncertain) {
+			check, done := m.workContext(parent, 5*time.Second)
+			defer done()
+			_ = m.installTxStore().UpdateInstallTx(check, decision.ID, "failed", "")
+		}
 	}
 	return err
 }
@@ -770,9 +838,8 @@ func (m *Manager) disable(ctx context.Context, name string) error {
 	return err
 }
 
-// Reload re-reads a plugin's manifest and restarts its VM in place. The new
-// VM is built before the old one is swapped out; a failed reload keeps the old
-// runtime alive and marks the instance degraded.
+// Reload keeps the old VM paused through activation. Only a confirmed
+// rollback permits it to serve against the old schema again.
 func (m *Manager) Reload(ctx context.Context, name string) error {
 	finish, err := m.beginChange(ctx, name)
 	if err != nil {
@@ -786,7 +853,11 @@ func (m *Manager) Reload(ctx context.Context, name string) error {
 		return ErrPluginNotFound
 	}
 	wasEnabled := old.enabled
+	recoverEnabled := old.loadFailed && old.state == "error"
 	m.mu.RUnlock()
+	if recoverEnabled {
+		wasEnabled = m.enabledOption(ctx, name)
+	}
 	info, err := loadManifest(filepath.Join(m.pluginDir(), name), name)
 	if err != nil {
 		return m.changeFailed(ctx, old, "degraded", err)
@@ -807,6 +878,12 @@ func (m *Manager) Reload(ctx context.Context, name string) error {
 // version and configuration. Reload preserves the prior state (including
 // disabled) and degrades health. Enable has no running fallback.
 func (m *Manager) changeFailed(ctx context.Context, inst *instance, health string, err error) error {
+	if errors.Is(err, errSwapUncertain) {
+		// Keep SQL (including enabled state and queue) untouched. Discovery
+		// can reconstruct the committed generation once the store is back.
+		m.replaceInstance(inst.info.Name, failedInstance(inst.info.Name, err))
+		return err
+	}
 	msg := err.Error()
 	m.mu.Lock()
 	if health == "error" {

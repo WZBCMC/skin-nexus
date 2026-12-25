@@ -174,6 +174,8 @@ type swapIntent struct {
 	Previous *bundleOrigin
 	Rollback bool
 	Tracked  bool // ID also names a row updated inside the activation transaction
+	Marker   bool // platform stores without the SQL installation ledger
+	Staged   bool // previous tree and public receipt await promotion
 	ID       string
 }
 
@@ -186,6 +188,9 @@ func (m *Manager) pendingIntent(name string) (swapIntent, error) {
 	if err != nil || len(id) != 16 || j.Incoming.Name != name || j.Incoming.Blocked || j.Incoming.TreeSHA == "" {
 		return j, ErrDigestMismatch
 	}
+	if j.Staged && (j.Rollback || j.Previous == nil || j.Previous.Name != name || j.Previous.TreeSHA == "") {
+		return j, ErrDigestMismatch
+	}
 	return j, nil
 }
 
@@ -193,7 +198,54 @@ func (m *Manager) outgoingPath(j swapIntent) string {
 	if j.Rollback || (j.Previous != nil && j.Previous.Blocked && j.Previous.TreeSHA == "") {
 		return filepath.Join(m.stateDir(), "quarantine", "trash", j.ID)
 	}
+	if j.Staged {
+		return filepath.Join(m.stateDir(), "pending", j.Incoming.Name, "tree")
+	}
 	return filepath.Join(m.stateDir(), "rollback", j.Incoming.Name)
+}
+
+// The old rollback point remains untouched until both SQL and the new
+// origin are durable. Each rename can be replayed independently after a crash.
+func (m *Manager) promoteRollback(j swapIntent) error {
+	name := j.Incoming.Name
+	staged := m.outgoingPath(j)
+	backup := filepath.Join(m.stateDir(), "rollback", name)
+	if _, err := os.Lstat(staged); err == nil {
+		if err := j.Previous.checkPrevious(name, staged); err != nil {
+			return err
+		}
+		if err := os.RemoveAll(backup); err != nil {
+			return err
+		}
+		if err := os.Rename(staged, backup); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	} else if err := j.Previous.checkPrevious(name, backup); err != nil {
+		return err
+	}
+	if err := os.Rename(staged+".json", backup+".json"); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	var receipt rollbackReceipt
+	if err := readRecord(backup+".json", &receipt); err != nil {
+		return err
+	}
+	if receipt.bundleOrigin != *j.Previous {
+		return ErrDigestMismatch
+	}
+	return nil
+}
+
+func (m *Manager) clearPending(j swapIntent) error {
+	name := j.Incoming.Name
+	if j.Staged {
+		if err := os.RemoveAll(filepath.Join(m.stateDir(), "pending", name)); err != nil {
+			return err
+		}
+	}
+	return os.Remove(m.swapPath("pending", name))
 }
 
 func (m *Manager) finishSwap(j swapIntent) error {
@@ -201,12 +253,16 @@ func (m *Manager) finishSwap(j swapIntent) error {
 	if err := writeRecord(m.swapPath("origins", name), j.Incoming); err != nil {
 		return err
 	}
-	if j.Rollback {
+	if j.Staged {
+		if err := m.promoteRollback(j); err != nil {
+			return err
+		}
+	} else if j.Rollback {
 		if err := os.Remove(m.swapPath("rollback", name)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}
-	return os.Remove(m.swapPath("pending", name))
+	return m.clearPending(j)
 }
 
 // A later change may retry publication cleanup without restarting. A
@@ -272,6 +328,8 @@ func (m *Manager) recoverSwaps(ctx context.Context) (map[string]bool, error) {
 	return blocked, nil
 }
 
+func activationKey(name string) string { return "plugin_activation:" + name }
+
 func (m *Manager) swapCommitted(ctx context.Context, j swapIntent) (bool, error) {
 	if j.Tracked {
 		st := m.installTxStore()
@@ -297,6 +355,14 @@ func (m *Manager) swapCommitted(ctx context.Context, j swapIntent) (bool, error)
 		default:
 			return false, errSwapUncertain
 		}
+	}
+	if j.Marker {
+		st := m.platformStore()
+		if st == nil {
+			return false, ErrPluginNoStore
+		}
+		id, ok, err := st.GetOption(ctx, activationKey(j.Incoming.Name))
+		return ok && id == j.ID, err
 	}
 	// Legacy journals and hosts without the SQL installation ledger.
 	if st := m.platformStore(); st != nil {
@@ -330,7 +396,6 @@ func (o bundleOrigin) checkPrevious(name, path string) error {
 // SQL is the commit point. Until then restore the previous tree, even for
 // a same-version replacement. Recovery is idempotent across both renames.
 func (m *Manager) recoverSwap(ctx context.Context, name string) error {
-	pending := m.swapPath("pending", name)
 	j, err := m.pendingIntent(name)
 	if err != nil {
 		return err
@@ -352,7 +417,7 @@ func (m *Manager) recoverSwap(ctx context.Context, name string) error {
 	// A tracked commit is authoritative even if a directory has since
 	// disappeared. For legacy journals, never infer a commit from identical
 	// metadata before either rename, including after a non-purging uninstall.
-	if j.Tracked || (!previousInPlace && targetErr == nil) {
+	if j.Tracked || j.Marker || (!previousInPlace && targetErr == nil) {
 		committed, err := m.swapCommitted(ctx, j)
 		if err != nil {
 			return err
@@ -368,7 +433,7 @@ func (m *Manager) recoverSwap(ctx context.Context, name string) error {
 		if err := j.Previous.checkPrevious(name, target); err != nil {
 			return err
 		}
-		return os.Remove(pending)
+		return m.clearPending(j)
 	}
 	if j.Previous != nil {
 		if err := j.Previous.checkPrevious(name, old); err != nil {
@@ -392,10 +457,11 @@ func (m *Manager) recoverSwap(ctx context.Context, name string) error {
 			return err
 		}
 	}
-	return os.Remove(pending)
+	return m.clearPending(j)
 }
 
 func (m *Manager) swap(ctx context.Context, source string, j swapIntent, enabled bool, snapshot []byte) error {
+	j.Marker = !j.Tracked && m.platformStore() != nil
 	incoming := j.Incoming
 	name := incoming.Name
 	info, err := loadManifest(source, name)
@@ -430,24 +496,20 @@ func (m *Manager) swap(ctx context.Context, source string, j swapIntent, enabled
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	old := m.outgoingPath(j)
-	if err := os.MkdirAll(filepath.Dir(old), 0700); err != nil {
-		return err
-	}
+	var receipt rollbackReceipt
 	if j.Previous != nil && !j.Rollback && j.Previous.TreeSHA != "" {
-		receipt := rollbackReceipt{bundleOrigin: *j.Previous}
+		j.Staged = true
+		receipt.bundleOrigin = *j.Previous
 		if !j.Previous.Blocked {
 			receipt.Public, snapshot, err = m.upgradeConfig(ctx, info)
 			if err != nil {
 				return err
 			}
 		}
-		if err := os.RemoveAll(old); err != nil {
-			return err
-		}
-		if err := writeRecord(old+".json", receipt); err != nil {
-			return err
-		}
+	}
+	old := m.outgoingPath(j)
+	if err := os.MkdirAll(filepath.Dir(old), 0700); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -455,9 +517,14 @@ func (m *Manager) swap(ctx context.Context, source string, j swapIntent, enabled
 	if err := writeRecord(pending, j); err != nil {
 		return err
 	}
+	if j.Staged {
+		if err := writeRecord(old+".json", receipt); err != nil {
+			return errors.Join(err, m.clearPending(j))
+		}
+	}
 	if j.Previous != nil {
 		if err := os.Rename(target, old); err != nil {
-			return errors.Join(err, os.Remove(pending))
+			return errors.Join(err, m.clearPending(j))
 		}
 	}
 	if err := os.Rename(source, target); err != nil {
@@ -466,7 +533,7 @@ func (m *Manager) swap(ctx context.Context, source string, j swapIntent, enabled
 				return errors.Join(err, restore)
 			}
 		}
-		return errors.Join(err, os.Remove(pending))
+		return errors.Join(err, m.clearPending(j))
 	}
 	m.stopRuntime(name)
 	load := func(origin bundleOrigin, restore bool) error {
@@ -508,7 +575,7 @@ func (m *Manager) swap(ctx context.Context, source string, j swapIntent, enabled
 			}
 			failure = errors.Join(failure, load(*j.Previous, true))
 		}
-		return errors.Join(failure, os.Remove(pending))
+		return errors.Join(failure, m.clearPending(j))
 	}
 	// SQL and the published runtime are already authoritative. A receipt
 	// failure is retryable cleanup, never a failed activation.

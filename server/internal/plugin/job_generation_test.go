@@ -12,7 +12,7 @@ import (
 )
 
 func TestClaimOverlapsRetirement(t *testing.T) {
-	for _, op := range []string{"disable", "reload", "upgrade", "uninstall"} {
+	for _, op := range []string{"disable", "reload", "upgrade", "uninstall", "purge"} {
 		t.Run(op, func(t *testing.T) {
 			q := jobStore(t)
 			m := newJobHost(t, putPlugin(t, "probe", probeManifest, probeScript), q)
@@ -48,8 +48,8 @@ func TestClaimOverlapsRetirement(t *testing.T) {
 				pkg := filepath.Join(t.TempDir(), "probe.zip")
 				writeZip(t, pkg, map[string]string{"plugin.json": strings.Replace(probeManifest, "1.0.0", "2.0.0", 1), "index.js": probeScript})
 				_, err = m.InstallBundle(ctx, pkg, InstallOptions{AcceptUnverified: true})
-			case "uninstall":
-				err = m.Uninstall(ctx, "probe", false)
+			case "uninstall", "purge":
+				err = m.Uninstall(ctx, "probe", op == "purge")
 			}
 			close(release)
 			<-done
@@ -57,6 +57,12 @@ func TestClaimOverlapsRetirement(t *testing.T) {
 				t.Fatal(err)
 			}
 			j, err := q.Get(ctx, "claim")
+			if op == "purge" {
+				if !errors.Is(err, jobs.ErrNotFound) {
+					t.Fatal("retired worker restored a purged claim", err)
+				}
+				return
+			}
 			want := "paused"
 			if op == "reload" || op == "upgrade" {
 				want = "queued"

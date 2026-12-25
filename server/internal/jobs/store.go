@@ -217,8 +217,8 @@ func (s *Store) Claim(ctx context.Context, worker string, now time.Time, lease t
 }
 
 // SaveStep persists the cursor and releases the lease so the next tick can
-// claim the job again. Keeping the lease would stall every step until it
-// expires (30s), which also delays cancel/resume past the one-step budget.
+// claim the job again. Production leases last 90s, while a single handler
+// step has at most 30s. Only abandoned work needs to wait for lease expiry.
 // delay lets a plugin space upstream calls without blocking its VM.
 func (s *Store) SaveStep(ctx context.Context, id, worker string, cursor []byte, progress int, message string, delay time.Duration) (bool, error) {
 	if delay < 0 {
@@ -344,6 +344,13 @@ func (s *Store) Resume(ctx context.Context, id string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// PurgePlugin supports standalone hosts with a queue but no platform store.
+// The SQL platform deletes these rows with the rest of the plugin's data.
+func (s *Store) PurgePlugin(ctx context.Context, plugin string) error {
+	_, err := s.db.Statements(ctx).ExecContext(ctx, "DELETE FROM host_jobs WHERE plugin=?", plugin)
+	return err
 }
 
 func (s *Store) PausePlugin(ctx context.Context, plugin string) error {

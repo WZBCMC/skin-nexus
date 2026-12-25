@@ -59,7 +59,7 @@ func (m *Manager) upgradeConfig(ctx context.Context, info Info) (backup, incomin
 		if err != nil {
 			return nil, nil, err
 		}
-		stripSecrets(values, cur.configSchema.Fields)
+		cur.configSchema.stripSecrets(values)
 	}
 	backup, err = json.Marshal(values)
 	if err != nil || info.Config == nil {
@@ -69,13 +69,20 @@ func (m *Manager) upgradeConfig(ctx context.Context, info Info) (backup, incomin
 	if err != nil {
 		return nil, nil, err
 	}
-	for key := range values {
-		if schema.ByName[key] == nil {
-			delete(values, key)
-		}
-	}
+	keepDeclared(values, schema.ByName)
 	incoming, err = json.Marshal(values)
 	return backup, incoming, err
+}
+
+func keepDeclared(values map[string]any, fields map[string]*ConfigField) {
+	for name, value := range values {
+		f := fields[name]
+		if f == nil {
+			delete(values, name)
+		} else if obj, ok := value.(map[string]any); ok && f.Type == "object" {
+			keepDeclared(obj, f.ByName)
+		}
+	}
 }
 
 func (m *Manager) loadConfig(ctx context.Context, name string, info Info, snapshot []byte) (*ConfigSchema, *configState, error) {
@@ -87,6 +94,7 @@ func (m *Manager) loadConfig(ctx context.Context, name string, info Info, snapsh
 		return nil, nil, err
 	}
 	raw := map[string]any{}
+	legacy := false
 	if st := m.platformStore(); st != nil {
 		data := snapshot
 		if data == nil {
@@ -99,13 +107,22 @@ func (m *Manager) loadConfig(ctx context.Context, name string, info Info, snapsh
 		if err != nil {
 			return schema, newConfigState(nil), err
 		}
-		for key := range schema.SecretFields() {
-			delete(raw, key)
-			ct, nonce, _, ok, err := st.GetPluginSecret(ctx, name, key)
+		for _, f := range schema.secrets {
+			obj := f.parent(raw, false)
+			previous, present := obj[f.name]
+			delete(obj, f.name)
+			ct, nonce, _, ok, err := st.GetPluginSecret(ctx, name, f.key)
 			if err != nil {
 				return schema, newConfigState(nil), err
 			}
 			if !ok {
+				// Older hosts stored nested secrets in public JSON. Promote
+				// them atomically with the sanitized metadata, never from a
+				// rollback receipt and never over an existing ciphertext.
+				if snapshot == nil && len(f.parents) > 0 && present && previous != "" && previous != nil {
+					obj[f.name] = previous
+					legacy = true
+				}
 				continue
 			}
 			if m.cfg.SecretBox == nil {
@@ -113,16 +130,20 @@ func (m *Manager) loadConfig(ctx context.Context, name string, info Info, snapsh
 			}
 			plain, err := m.cfg.SecretBox.OpenString(ct, nonce)
 			if err != nil {
-				return schema, newConfigState(nil), fmt.Errorf("secret %s: %w", key, err)
+				return schema, newConfigState(nil), fmt.Errorf("secret %s: %w", f.key, err)
 			}
-			raw[key] = plain
+			if obj := f.parent(raw, true); obj != nil {
+				obj[f.name] = plain
+			}
 		}
 	}
 	values, err := schema.Normalize(raw)
 	if err != nil {
 		return schema, newConfigState(nil), err
 	}
-	return schema, newConfigState(values), nil
+	cfg := newConfigState(values)
+	cfg.importSecrets = legacy
+	return schema, cfg, nil
 }
 
 // PluginConfig returns the schema and masked values for the admin form.
@@ -175,71 +196,74 @@ func (m *Manager) SavePluginConfig(ctx context.Context, name string, values map[
 	if st == nil {
 		return nil, ErrPluginNoStore
 	}
-	normalized, err := schema.Normalize(values)
+	input := cloneJSON(values).(map[string]any)
+	for _, f := range schema.secrets {
+		obj := f.parent(input, false)
+		v, present := obj[f.name]
+		if present && v != secretMask {
+			if v == nil {
+				return nil, &ConfigError{Path: f.name, Message: "must not be null"}
+			}
+			if v == "" {
+				delete(obj, f.name)
+			}
+			continue
+		}
+		delete(obj, f.name)
+		if prior, ok := f.parent(old, false)[f.name]; ok {
+			if parent := f.parent(input, true); parent != nil {
+				parent[f.name] = prior
+			}
+		}
+	}
+	normalized, err := schema.Normalize(input)
 	if err != nil {
 		return nil, err
 	}
-	secretFields := schema.SecretFields()
-	public := map[string]any{}
-	for k, v := range normalized {
-		if secretFields[k] {
-			continue
-		}
-		public[k] = v
-	}
+	public := cloneJSON(normalized).(map[string]any)
+	schema.stripSecrets(public)
 	raw, err := json.Marshal(public)
 	if err != nil {
 		return nil, err
 	}
-	if err := st.SetPluginConfig(ctx, name, raw); err != nil {
+	if err := m.withActivation(ctx, func(ctx context.Context) error {
+		if err := st.SetPluginConfig(ctx, name, raw); err != nil {
+			return err
+		}
+		for _, f := range schema.secrets {
+			if f.parent(values, false)[f.name] == "" {
+				if err := st.DeletePluginSecret(ctx, name, f.key); err != nil {
+					return err
+				}
+			}
+		}
+		return m.writeSecrets(ctx, name, schema, normalized, old)
+	}); err != nil {
 		return nil, err
 	}
-	for key := range secretFields {
-		v, present := values[key]
-		if !present {
-			if oldV, ok := old[key]; ok {
-				normalized[key] = oldV
-			}
+	inst.config.replace(normalized)
+	m.audit(ctx, "plugin_config_update", map[string]any{"plugin": name, "keys": sortedKeys(values)})
+	return m.PluginConfig(name)
+}
+
+func (m *Manager) writeSecrets(ctx context.Context, name string, schema *ConfigSchema, values, old map[string]any) error {
+	for _, f := range schema.secrets {
+		s, ok := f.parent(values, false)[f.name].(string)
+		if !ok || f.parent(old, false)[f.name] == s {
 			continue
 		}
-		if s, ok := v.(string); ok && s == "********" {
-			if oldV, ok := old[key]; ok {
-				normalized[key] = oldV
-			} else {
-				delete(normalized, key)
-			}
-			continue
-		}
-		if s, ok := v.(string); ok && s == "" {
-			if err := st.DeletePluginSecret(ctx, name, key); err != nil {
-				return nil, err
-			}
-			delete(normalized, key)
-			continue
-		}
-		s := fmt.Sprint(v)
 		if m.cfg.SecretBox == nil {
-			return nil, ErrPluginNoSecrets
+			return ErrPluginNoSecrets
 		}
 		ct, nonce, err := m.cfg.SecretBox.SealString(s)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if err := st.SetPluginSecret(ctx, name, key, ct, nonce, m.cfg.SecretBox.KeyVersion()); err != nil {
-			return nil, err
+		if err := m.platformStore().SetPluginSecret(ctx, name, f.key, ct, nonce, m.cfg.SecretBox.KeyVersion()); err != nil {
+			return err
 		}
-		normalized[key] = s
 	}
-	m.mu.Lock()
-	if cur, ok := m.instances[name]; ok {
-		if cur.config == nil {
-			cur.config = newConfigState(nil)
-		}
-		cur.config.replace(normalized)
-	}
-	m.mu.Unlock()
-	m.audit(ctx, "plugin_config_update", map[string]any{"plugin": name, "keys": sortedKeys(values)})
-	return m.PluginConfig(name)
+	return nil
 }
 
 func sortedKeys(m map[string]any) []string {

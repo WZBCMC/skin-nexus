@@ -281,6 +281,9 @@ func (m *Manager) Rollback(ctx context.Context, name string) error {
 		return err
 	}
 	defer finish()
+	if err := m.checkPending(ctx, name); err != nil {
+		return err
+	}
 	backup := filepath.Join(m.stateDir(), "rollback", name)
 	if _, err := os.Stat(backup); err != nil {
 		return ErrNoRollback
@@ -337,10 +340,27 @@ func (m *Manager) Uninstall(ctx context.Context, name string, purge bool) error 
 	if err := m.checkPending(ctx, name); err != nil {
 		return err
 	}
+	purger, canPurge := m.platformStore().(DataPurger)
+	if purge && !canPurge && m.platformStore() != nil {
+		return ErrPluginNoStore
+	}
 	if err := m.disable(ctx, name); err != nil {
 		return err
 	}
-	if m.cfg.Jobs != nil {
+	// disable has unpublished and joined all VMs, including routes that
+	// submit jobs. A late claim still has to match its original lease and
+	// the worker's final UPDATE can never recreate a deleted row.
+	if purge {
+		for _, path := range []string{
+			filepath.Join(m.stateDir(), "rollback", name),
+			m.swapPath("rollback", name),
+			filepath.Join(m.stateDir(), "pending", name),
+		} {
+			if err := os.RemoveAll(path); err != nil {
+				return err
+			}
+		}
+	} else if m.cfg.Jobs != nil {
 		if err := m.cfg.Jobs.ReconcileHandlers(ctx, name, nil); err != nil {
 			return err
 		}
@@ -350,22 +370,37 @@ func (m *Manager) Uninstall(ctx context.Context, name string, purge bool) error 
 	if err := os.MkdirAll(filepath.Dir(trash), 0o755); err != nil {
 		return err
 	}
-	if _, err := os.Stat(target); err == nil {
+	moved := false
+	if _, err := os.Lstat(target); err == nil {
 		if err := os.Rename(target, trash); err != nil {
 			return err
 		}
+		moved = true
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	m.removeInstance(name)
-	_ = os.Remove(m.swapPath("origins", name))
+	// Never leave a managed live tree without its SQL trust record, even
+	// if Windows refuses the rename. Keep the disabled instance retryable.
 	if purge {
-		if p, ok := m.platformStore().(DataPurger); ok {
-			if err := p.DeletePluginData(ctx, name); err != nil {
+		if moved {
+			if err := os.RemoveAll(trash); err != nil {
+				return err
+			}
+		}
+		if canPurge {
+			if err := purger.DeletePluginData(ctx, name); err != nil {
+				return err
+			}
+		} else if m.cfg.Jobs != nil {
+			if err := m.cfg.Jobs.PurgePlugin(ctx, name); err != nil {
 				return err
 			}
 		}
 	}
+	if err := os.Remove(m.swapPath("origins", name)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	m.removeInstance(name)
 	m.audit(ctx, "plugin_uninstall", map[string]any{"plugin": name, "purge": purge})
 	return nil
 }
@@ -386,6 +421,11 @@ func (m *Manager) stopRuntime(name string) {
 	m.refreshHostInfoLocked()
 	m.mu.Unlock()
 	closeRuntimes(rt, jobRt)
+	if jobRt != nil {
+		// No old step may publish a cursor after migration or purge.
+		inst.jobSem <- struct{}{}
+		<-inst.jobSem
+	}
 }
 
 func (m *Manager) removeInstance(name string) {
@@ -417,9 +457,23 @@ func (m *Manager) CleanupOldState(maxAge time.Duration) {
 	}
 	cut := time.Now().Add(-maxAge)
 	for _, e := range entries {
-		info, err := e.Info()
-		if err == nil && info.ModTime().Before(cut) {
-			_ = os.RemoveAll(filepath.Join(root, e.Name()))
+		if !e.IsDir() || !nameRe.MatchString(e.Name()) {
+			continue
 		}
+		name := e.Name()
+		finish, err := m.beginChange(m.ctx, name)
+		if err != nil {
+			return
+		}
+		// Expire a pair by the receipt's publication time. An old file
+		// mtime in a freshly upgraded tree must not evict its rollback.
+		receipt := m.swapPath("rollback", name)
+		_, pendingErr := os.Lstat(m.swapPath("pending", name))
+		if info, err := os.Lstat(receipt); os.IsNotExist(pendingErr) && err == nil && info.ModTime().Before(cut) {
+			if os.RemoveAll(filepath.Join(root, name)) == nil {
+				_ = os.Remove(receipt)
+			}
+		}
+		finish()
 	}
 }
