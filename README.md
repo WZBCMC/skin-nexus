@@ -226,7 +226,7 @@ cd server && SKIN_TEST_DSN='user:pass@tcp(127.0.0.1:3306)/skin_nexus_test?parseT
 | Integrate launchers and per-server access | [`docs/launcher-api.md`](docs/launcher-api.md) · [`docs/server-access.md`](docs/server-access.md) |
 | Read release and change history | [`docs/CHANGELOG.md`](docs/CHANGELOG.md) |
 
-Current version: v0.7.0. Latest update: shipped V4 Phase 1 & 2 UI overhaul (four sky presets, zero-shift nav & mobile dock, dressing room, wardrobe & skin library, outer-layer thumbnails, group photo, plugin iframe sky sync) plus off-campus invite applications with transactional audit logging; full history in [`docs/CHANGELOG.md`](docs/CHANGELOG.md).
+Current version: v0.7.0. Latest update: shipped V4 Phase 1 & 2 UI overhaul (four sky presets, zero-shift nav & mobile dock, dressing room, wardrobe & skin library, outer-layer thumbnails, group photo, plugin iframe sky sync) plus off-campus invite applications with transactional audit logging, and fixed OIDC device-code verification links coming back relative (launchers could not open them); full history in [`docs/CHANGELOG.md`](docs/CHANGELOG.md).
 
 ## Boundaries and License
 

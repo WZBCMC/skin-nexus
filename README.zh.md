@@ -226,7 +226,7 @@ cd server && SKIN_TEST_DSN='user:pass@tcp(127.0.0.1:3306)/skin_nexus_test?parseT
 | 启动器对接与按服接入模块 | [`docs/launcher-api.md`](docs/launcher-api.md) · [`docs/server-access.md`](docs/server-access.md) |
 | 迭代变更日志 | [`docs/CHANGELOG.md`](docs/CHANGELOG.md) |
 
-当前版本：v0.7.0。最新进展：已完成 V4 一二期界面改版（四种天色、零抖动导航与手机底栏、更衣间、衣柜与皮肤库、列表外层缩略图、场景合影、插件天色跟随）以及校外邀请码申请与同事务审计落地；完整记录见 [`docs/CHANGELOG.md`](docs/CHANGELOG.md)。
+当前版本：v0.7.0。最新进展：已完成 V4 一二期界面改版（四种天色、零抖动导航与手机底栏、更衣间、衣柜与皮肤库、列表外层缩略图、场景合影、插件天色跟随）以及校外邀请码申请与同事务审计落地，并修复 OIDC 设备码验证链接为相对路径导致启动器无法打开的问题；完整记录见 [`docs/CHANGELOG.md`](docs/CHANGELOG.md)。
 
 ## 边界与许可
 
