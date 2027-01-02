@@ -11,7 +11,7 @@
 <p align="center">The WZBC MC club skin site and self-hosted Minecraft external-login server: sign in once in your launcher and join straight away, while skins, capes and player management stay in your hands.</p>
 
 <p align="center">
-  <a href="https://github.com/YimingZhanshen/skin-nexus/releases/tag/v0.7.0"><img src="https://img.shields.io/badge/release-v0.7.0-601986" alt="release v0.7.0"></a>
+  <a href="https://github.com/YimingZhanshen/skin-nexus/releases/tag/v0.8.0"><img src="https://img.shields.io/badge/release-v0.8.0-601986" alt="release v0.8.0"></a>
   <a href="https://github.com/WZBCMC/skin-nexus/actions/workflows/ci.yml"><img src="https://github.com/WZBCMC/skin-nexus/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/Go-1.26-00ADD8" alt="Go 1.26">
   <img src="https://img.shields.io/badge/Vue-3-42B883" alt="Vue 3">
@@ -226,7 +226,7 @@ cd server && SKIN_TEST_DSN='user:pass@tcp(127.0.0.1:3306)/skin_nexus_test?parseT
 | Integrate launchers and per-server access | [`docs/launcher-api.md`](docs/launcher-api.md) · [`docs/server-access.md`](docs/server-access.md) |
 | Read release and change history | [`docs/CHANGELOG.md`](docs/CHANGELOG.md) |
 
-Current version: v0.7.0. Latest update: shipped V4 Phase 1 & 2 UI overhaul (four sky presets, zero-shift nav & mobile dock, dressing room, wardrobe & skin library, outer-layer thumbnails, group photo, plugin iframe sky sync) plus off-campus invite applications with transactional audit logging; full history in [`docs/CHANGELOG.md`](docs/CHANGELOG.md).
+Current version: v0.8.0. Latest update: shipped V4 Phase 1 & 2 UI overhaul (four sky presets, zero-shift nav & mobile dock, dressing room, wardrobe & skin library, outer-layer thumbnails, group photo, plugin iframe sky sync) plus off-campus invite applications with transactional audit logging; full history in [`docs/CHANGELOG.md`](docs/CHANGELOG.md).
 
 ## Boundaries and License
 

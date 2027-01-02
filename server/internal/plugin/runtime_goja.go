@@ -64,14 +64,15 @@ type guardEntry struct {
 	failClosed bool
 }
 
-// routeEntry is one plugin-contributed read-only route.
+// routeEntry binds either a VM callback or a host-owned review endpoint.
 type routeEntry struct {
-	method  string
-	path    string // cleaned, leading "/"
-	tier    RouteTier
-	spec    RouteSpec
-	fn      goja.Callable
-	timeout time.Duration
+	method       string
+	path         string // cleaned, leading "/"
+	tier         RouteTier
+	spec         RouteSpec
+	fn           goja.Callable
+	inviteReview bool
+	timeout      time.Duration
 }
 
 // runtime owns a single plugin's goja VM and its registrations. goja is not
@@ -771,7 +772,8 @@ func (rt *runtime) regRoute(call goja.FunctionCall) goja.Value {
 	method := strings.ToUpper(strings.TrimSpace(call.Argument(0).String()))
 	rawPath := call.Argument(1).String()
 	cb, ok := goja.AssertFunction(call.Argument(2))
-	if !ok {
+	native := !ok && call.Argument(2).StrictEquals(rt.vm.ToValue("invite-applications"))
+	if !ok && !native {
 		rt.loadErr = errors.New("route handler must be a function")
 		return goja.Undefined()
 	}
@@ -793,7 +795,15 @@ func (rt *runtime) regRoute(call goja.FunctionCall) goja.Value {
 		rt.loadErr = fmt.Errorf("missing permission for route tier %q", tier)
 		return goja.Undefined()
 	}
-	rt.routes = append(rt.routes, routeEntry{method: method, path: clean, tier: tier, spec: spec, fn: cb, timeout: routeTimeout(spec, rt.defaults.route)})
+	if native {
+		allowed := method == "GET" && (clean == "/applications" || clean == "/applications/{ref}") ||
+			method == "POST" && clean == "/applications/{ref}/decision" && spec.CSRF
+		if !allowed || tier != RouteTierAdmin || rt.info.Name != "invite-applications" || !rt.info.hasPermission(PermInviteReview) {
+			rt.loadErr = errors.New("invalid invite review binding")
+			return goja.Undefined()
+		}
+	}
+	rt.routes = append(rt.routes, routeEntry{inviteReview: native, method: method, path: clean, tier: tier, spec: spec, fn: cb, timeout: routeTimeout(spec, rt.defaults.route)})
 	if len(rt.routes) > maxRoutesPerPlugin {
 		rt.loadErr = errors.New("too many routes")
 		return goja.Undefined()

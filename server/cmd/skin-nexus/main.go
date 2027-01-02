@@ -65,7 +65,7 @@ import (
 )
 
 var (
-	version     = "0.7.0"
+	version     = "0.8.0"
 	commit      = ""
 	buildTime   = ""
 	buildBranch = ""
@@ -389,6 +389,7 @@ func main() {
 		Store:           pluginStore{st: st},
 		SecretBox:       pluginSecrets,
 		SessionResolver: pluginSessionResolver{st: st},
+		InviteReviews:   adminapi.InviteReviews(st),
 		// Uninstall removes this plugin's external-login bindings and pending
 		// states; disabling keeps them (the entry hides, the bindings stay).
 		PurgeExternalLogin: st.DeleteExternalLoginByPlugin,

@@ -69,6 +69,7 @@ const (
 	PermUIAssets          = "ui:assets"
 	PermUIForms           = "ui:forms"
 	PermHTTPRoutesSession = "http:routes:session"
+	PermInviteReview      = "invite-applications:review"
 	PermHTTPRoutesAdmin   = "http:routes:admin"
 	PermHTTPRoutesSuper   = "http:routes:superadmin"
 	PermHTTPRoutesBearer  = "http:routes:bearer"

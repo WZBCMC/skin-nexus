@@ -404,7 +404,7 @@ jobs:
           # only the local-build default.
           build-args: |
             GOPROXY=https://proxy.golang.org,direct
-            BUILD_VERSION=0.7.0
+            BUILD_VERSION=0.8.0
             BUILD_COMMIT=${{ github.sha }}
             BUILD_TIME=${{ github.run_started_at }}
             BUILD_BRANCH=${{ github.ref_name }}

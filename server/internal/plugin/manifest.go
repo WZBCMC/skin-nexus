@@ -89,6 +89,7 @@ var knownPermissions = map[string]bool{
 	PermUIForms:           true,
 	PermHTTPRoutesSession: true,
 	PermHTTPRoutesAdmin:   true,
+	PermInviteReview:      true,
 	PermHTTPRoutesSuper:   true,
 	PermHTTPRoutesBearer:  true,
 	PermNetHTTP:           true,

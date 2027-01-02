@@ -35,6 +35,7 @@ type RuntimeConfig struct {
 	Store       PlatformStore
 	Audit       func(ctx context.Context, action string, detail map[string]any)
 
+	InviteReviews   http.HandlerFunc
 	SessionResolver SessionResolver
 	SessionCookie   string
 	BearerResolver  BearerResolver // Authorization: Bearer → identity (machine clients)

@@ -51,6 +51,32 @@ skin.route("GET", "/item/{id}", function (r) { return {id: r.params.id}; });
 skin.route("GET", "/files/{rest...}", function (r) { return {rest: r.params.rest}; });
 `
 
+func TestInviteReviewBindingScope(t *testing.T) {
+	const name = "invite-applications"
+	const manifest = `{"name":"invite-applications","version":"1.0.0","hookApi":2,"entrypoint":"index.js",
+ "permissions":["http:routes:admin","invite-applications:review"],
+ "routes":[{"method":"GET","path":"/applications","tier":"admin"}]}`
+	for _, tc := range []struct{ label, pluginName, source, path string }{
+		{"other plugin", "another", strings.Replace(manifest, name, "another", 1), "/applications"},
+		{"missing grant", name, strings.Replace(manifest, `,"invite-applications:review"`, "", 1), "/applications"},
+		{"wrong route", name, strings.Replace(manifest, "/applications", "/other", 1), "/other"},
+		{"session tier", name, strings.ReplaceAll(manifest, "admin", "session"), "/applications"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			root := t.TempDir()
+			writePlugin(t, root, tc.pluginName, tc.source, `skin.route("GET", "`+tc.path+`", "invite-applications");`)
+			m := NewHost(RuntimeConfig{Dir: root, HostVersion: "0.8.0"})
+			defer m.Close()
+			if err := m.Load(root); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Enable(t.Context(), tc.pluginName); err == nil || !strings.Contains(err.Error(), "invalid invite review binding") {
+				t.Fatalf("unexpected binding result: %v", err)
+			}
+		})
+	}
+}
+
 func newRoutesHost(t *testing.T) *Manager {
 	t.Helper()
 	root := t.TempDir()

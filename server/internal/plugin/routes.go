@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"skin-nexus/server/internal/accesslog"
 	"skin-nexus/server/internal/i18n"
 )
 
@@ -40,6 +41,11 @@ func (m *Manager) Handler() http.Handler {
 		rest := strings.TrimPrefix(r.URL.Path, "/api/plugins/")
 		name, sub, _ := strings.Cut(rest, "/")
 		subPath := "/" + sub
+		if name == "invite-applications" {
+			accesslog.SuppressCapture(r.Context())
+			w.Header().Set("Cache-Control", "private, no-store")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+		}
 
 		m.mu.RLock()
 		inst, ok := m.instances[name]
@@ -119,6 +125,21 @@ func (m *Manager) Handler() http.Handler {
 			return
 		}
 
+		if entry.inviteReview {
+			// Never expose the request, response or actor to a VM callback.
+			if m.cfg.InviteReviews == nil || identity == nil || identity.ID <= 0 {
+				m.writePluginError(w, r, 403, "plugin.forbidden", "review unavailable", name, string(entry.tier), start)
+				return
+			}
+			ref := params["ref"]
+			if entry.path != "/applications" && ref == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			r.SetPathValue("ref", ref)
+			m.cfg.InviteReviews(w, r)
+			return
+		}
 		body, readErr := readRouteBody(w, r, entry)
 		if readErr != nil {
 			m.writePluginError(w, r, http.StatusRequestEntityTooLarge, "plugin.body_too_large", readErr.Error(), name, string(entry.tier), start)
@@ -203,7 +224,7 @@ func (m *Manager) writeBearerError(w http.ResponseWriter, r *http.Request, name 
 }
 
 func (m *Manager) logAccess(r *http.Request, name, method, path string, status int, tier RouteTier, id *SessionIdentity, start time.Time) {
-	if m.cfg.AccessLog == nil {
+	if name == "invite-applications" || m.cfg.AccessLog == nil {
 		return
 	}
 	var uid int64

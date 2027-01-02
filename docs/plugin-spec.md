@@ -680,3 +680,14 @@ CI 环境密钥签名并更新 registry/Pages → 主站市场 10 分钟内可�
 > 长任务只能用 `skin.jobs` 的 step + cursor，不得把循环爬取塞进一次请求；UI 页面/插槽用 iframe + postMessage bridge，表单字段用 `ui.forms`（不收集密码/密钥）；
 > guard 必须显式 `onError`；头像外链 host 必须写进 `media.avatarHosts`；
 > 过滤器/事件 fail-open，不改变 Yggdrasil 的 204/错误体/签名顺序。产物需通过 manifest 校验并在管理面板启用。
+
+### Invite application review (>=0.8.0)
+
+Only the enabled invite-applications plugin with both http:routes:admin and
+invite-applications:review may bind the literal handler "invite-applications"
+via skin.route. The three admin routes are GET /applications, GET
+/applications/{ref} and POST /applications/{ref}/decision (csrf required).
+They share the admin review DTO, filters, decision and publicReason validation
+and transaction. Go authenticates the session and handles the request directly.
+No request or result passes through the script VM. Disabling the plugin leaves
+the original admin endpoints, receipts and expiry processing intact.

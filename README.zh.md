@@ -11,7 +11,7 @@
 <p align="center">温州商学院 Minecraft 社团（WZBC MC）皮肤站与自托管外置登录服务：启动器登录一次直接进服，皮肤、披风与角色管理都握在自己手里。</p>
 
 <p align="center">
-  <a href="https://github.com/YimingZhanshen/skin-nexus/releases/tag/v0.7.0"><img src="https://img.shields.io/badge/release-v0.7.0-601986" alt="release v0.7.0"></a>
+  <a href="https://github.com/YimingZhanshen/skin-nexus/releases/tag/v0.8.0"><img src="https://img.shields.io/badge/release-v0.8.0-601986" alt="release v0.8.0"></a>
   <a href="https://github.com/WZBCMC/skin-nexus/actions/workflows/ci.yml"><img src="https://github.com/WZBCMC/skin-nexus/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/Go-1.26-00ADD8" alt="Go 1.26">
   <img src="https://img.shields.io/badge/Vue-3-42B883" alt="Vue 3">
@@ -226,7 +226,7 @@ cd server && SKIN_TEST_DSN='user:pass@tcp(127.0.0.1:3306)/skin_nexus_test?parseT
 | 启动器对接与按服接入模块 | [`docs/launcher-api.md`](docs/launcher-api.md) · [`docs/server-access.md`](docs/server-access.md) |
 | 迭代变更日志 | [`docs/CHANGELOG.md`](docs/CHANGELOG.md) |
 
-当前版本：v0.7.0。最新进展：已完成 V4 一二期界面改版（四种天色、零抖动导航与手机底栏、更衣间、衣柜与皮肤库、列表外层缩略图、场景合影、插件天色跟随）以及校外邀请码申请与同事务审计落地；完整记录见 [`docs/CHANGELOG.md`](docs/CHANGELOG.md)。
+当前版本：v0.8.0。最新进展：已完成 V4 一二期界面改版（四种天色、零抖动导航与手机底栏、更衣间、衣柜与皮肤库、列表外层缩略图、场景合影、插件天色跟随）以及校外邀请码申请与同事务审计落地；完整记录见 [`docs/CHANGELOG.md`](docs/CHANGELOG.md)。
 
 ## 边界与许可
 

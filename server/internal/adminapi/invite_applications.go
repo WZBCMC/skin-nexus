@@ -182,8 +182,15 @@ func (b *Backend) MountApplications(root *http.ServeMux, source, secret string) 
 	return lim.Stop
 }
 
-func (b *Backend) mountReviews(mux *http.ServeMux) {
-	review := func(w http.ResponseWriter, r *http.Request) {
+// InviteReviews exposes only the existing session-authenticated review handler.
+// The plugin host checks the session tier, verification gate and CSRF first.
+func InviteReviews(st *store.Mysql) http.HandlerFunc {
+	b := &Backend{Store: st}
+	return invitePrivate(b.auth(b.reviewHandler()))
+}
+
+func (b *Backend) reviewHandler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		uid := actorUID(r)
 		if uid <= 0 {
 			writeErrCode(w, 403, "Admin session required", i18n.MsgWebSessionRequired)
@@ -245,6 +252,10 @@ func (b *Backend) mountReviews(mux *http.ServeMux) {
 		}
 		writeJSON(w, 200, a)
 	}
+}
+
+func (b *Backend) mountReviews(mux *http.ServeMux) {
+	review := b.reviewHandler()
 	mux.HandleFunc("GET /api/admin/v1/invite-applications", b.auth(review))
 	mux.HandleFunc("GET /api/admin/v1/invite-applications/{ref}", b.auth(review))
 	mux.HandleFunc("POST /api/admin/v1/invite-applications/{ref}/decision", b.auth(review))
